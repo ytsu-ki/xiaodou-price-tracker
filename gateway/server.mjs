@@ -554,7 +554,7 @@ const TB_CONTEXT_ACCESSORY_RULES = [
 const TB_UPGRADE_HIJACK_RE = /[A-Za-z0-9._-]{2,20}\s*(?:升级版|升级款|替代款?)/gi;
 const TB_NOISE_WORDS = [
   "二手", "99新", "95新", "90新", "85新", "9成新", "8成新", "官翻", "翻新", "开箱机", "资源机", "样机", "展示机", "准新",
-  "官换", "工包", "后封",
+  "官换", "工包", "后封", "拆机件", "拆机",
   "仅定金", "预售定金", "空盒", "试用装", "小样", "体验装", "替换装", "单只装", "维修",
   "手机租", "双卡双待租", "租机", "租赁", "以租代购", "仅激活", "华强北", "平替",
 ];
@@ -1780,14 +1780,15 @@ export function createGateway(env = process.env, fetchImpl = globalThis.fetch) {
           const caveats = couponAmt > 0 || origin > price ? ["需领券"] : [];
           const tags = [];
           if (String(it?.user_type) === "1") tags.push("天猫");
-          const brand = String(it?.pinpai_name || it?.pinpai || "").trim();
+          const rawBrand = String(it?.pinpai_name || "").trim();
+          const brand = rawBrand && !/^[01]$|^-1$|^未知$/.test(rawBrand) ? rawBrand : "";
           const taoId = String(it?.tao_id || "").trim();
           const link = String(it?.item_url || "").trim()
             || (taoId ? `https://uland.taobao.com/item/edetail?id=${encodeURIComponent(taoId)}` : "");
           items.push({
             platform: "taobao",
             title,
-            brand: brand && brand !== "-1" ? brand : "",
+            brand,
             shop,
             price,
             origin_price: origin,
