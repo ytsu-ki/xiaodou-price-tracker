@@ -1330,7 +1330,7 @@ async function fetchOfficialPdd(query, titleHint, env, fetchImpl, cache = null, 
   if (!goodsSign && rawUrl && isAllowedHost(rawUrl, ["p.pinduoduo.com"])) {
     const srchShort = await callPddApi("pdd.ddk.goods.search", { pid, keyword: rawUrl, page: "1", page_size: "10" });
     const sList = Array.isArray(srchShort?.goods_search_response?.goods_list) ? srchShort.goods_search_response.goods_list : [];
-    if (sList.length === 1) {
+    if (sList.length === 1 && (Number(sList[0]?.min_group_price) > 0 || Number(sList[0]?.min_normal_price) > 0)) {
       return buildPddPricePayload(sList[0], rawUrl, {
         track_mode: "exact_item",
         match_source: "pdd_short_url",
@@ -1377,7 +1377,7 @@ async function fetchOfficialPdd(query, titleHint, env, fetchImpl, cache = null, 
     if (resolvedLink && isAllowedHost(resolvedLink, PDD_ALLOWED_HOSTS)) {
       const srchZs = await callPddApi("pdd.ddk.goods.search", { pid, keyword: resolvedLink, page: "1", page_size: "10" });
       const zList = Array.isArray(srchZs?.goods_search_response?.goods_list) ? srchZs.goods_search_response.goods_list : [];
-      if (zList.length === 1) {
+      if (zList.length === 1 && (Number(zList[0]?.min_group_price) > 0 || Number(zList[0]?.min_normal_price) > 0)) {
         return buildPddPricePayload(zList[0], rawUrl, {
           track_mode: "exact_item",
           match_source: "pdd_zs_search",
