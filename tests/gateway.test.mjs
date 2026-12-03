@@ -649,7 +649,50 @@ test("PDD official API signs MD5, resolves URL via zs.unit.url.gen -> goods.deta
   assert.equal(dFallback.link, "https://p.pinduoduo.com/xm5Short");
   assert.equal(dFallback.warnings.length, 1);
 
-  // 4. Auth/binding error (sub_code 60001) surfaces honestly as 503 and reflects in /v1/health readiness.pdd
+  // 4. zs.unit derived goods_sign returning 40009 on detail seamlessly resolves exact_item via search(short_url)
+  const gwZsSearch = createGateway(
+    { PDD_CLIENT_ID: "cid", PDD_CLIENT_SECRET: "sec", PDD_PID: "1_2", RATE_LIMIT_PER_MIN: "0" },
+    async (_url, opts) => {
+      const sp = new URLSearchParams(opts.body);
+      const t = sp.get("type");
+      if (t === "pdd.ddk.goods.zs.unit.url.gen") {
+        return mockResponse({
+          goods_zs_unit_generate_response: {
+            short_url: "https://p.pinduoduo.com/zsShort1",
+            multi_group_url: "https://mobile.yangkeduo.com/duo_coupon_landing.html?goods_id=125468105041&goods_sign=E932v1w1p8VteCBxweHBeTitvpBy_JQqO2FBsvD",
+          },
+        });
+      }
+      if (t === "pdd.ddk.goods.detail") {
+        return mockResponse({ error_response: { sub_code: "40009", sub_msg: "该查询不是来自终端用户的原始链接" } });
+      }
+      if (t === "pdd.ddk.goods.search" && sp.get("keyword") === "https://p.pinduoduo.com/zsShort1") {
+        return mockResponse({
+          goods_search_response: {
+            goods_list: [{
+              goods_sign: "E932v1w1p8VteCBxweHBeTitvpBy_JQqO2FBsvD",
+              goods_id: 125468105041,
+              goods_name: "心相印抽纸整箱",
+              min_group_price: 940,
+              min_normal_price: 1880,
+              unified_tags: ["百亿补贴"],
+            }],
+          },
+        });
+      }
+      return mockResponse({});
+    }
+  );
+  const rZs = await gwZsSearch.handle({
+    url: `/v1/price?platform=pdd&query=${encodeURIComponent("https://mobile.yangkeduo.com/goods.html?goods_id=125468105041")}`,
+  });
+  assert.equal(rZs.status, 200);
+  const dZs = JSON.parse(rZs.body).data;
+  assert.equal(dZs.track_mode, "exact_item");
+  assert.equal(dZs.actual_price, 9.4);
+  assert.equal(dZs.resolved_query, "https://p.pinduoduo.com/zsShort1");
+
+  // 5. Auth/binding error (sub_code 60001) surfaces honestly as 503 and reflects in /v1/health readiness.pdd
   const gwErr = createGateway(
     { PDD_CLIENT_ID: "cid", PDD_CLIENT_SECRET: "sec", PDD_PID: "1_2", RATE_LIMIT_PER_MIN: "0" },
     async () => mockResponse({ error_response: { sub_code: "60001", sub_msg: "未传入已经授权备案过的相关参数" } })

@@ -1227,7 +1227,9 @@ function buildPddPricePayload(item, fallbackLink = "", extra = {}) {
 
   return makePricePayload({
     item_key: pddStableKey(goodsSign, hasRealGid ? goodsId : ""),
-    resolved_query: isPddGoodsSign(goodsSign) ? goodsSign : "",
+    resolved_query: extra.resolved_query !== undefined
+      ? extra.resolved_query
+      : (isPddGoodsSign(goodsSign) ? goodsSign : ""),
     platform: "pdd",
     track_mode: extra.track_mode || "exact_item",
     match_source: extra.match_source || "pdd_goods_sign",
@@ -1324,7 +1326,21 @@ async function fetchOfficialPdd(query, titleHint, env, fetchImpl, cache = null, 
   let resolvedLink = "";
   let matchSource = "pdd_goods_sign";
 
-  // 1. 若传入拼多多商品链接或短链（白名单校验），优先通过官方 zs.unit.url.gen 精准换取 goods_sign
+  // 1a. 若传入 p.pinduoduo.com 短链（白名单校验），优先 1 次调用 goods.search(keyword=短链) 精准定位单品
+  if (!goodsSign && rawUrl && isAllowedHost(rawUrl, ["p.pinduoduo.com"])) {
+    const srchShort = await callPddApi("pdd.ddk.goods.search", { pid, keyword: rawUrl, page: "1", page_size: "10" });
+    const sList = Array.isArray(srchShort?.goods_search_response?.goods_list) ? srchShort.goods_search_response.goods_list : [];
+    if (sList.length === 1) {
+      return buildPddPricePayload(sList[0], rawUrl, {
+        track_mode: "exact_item",
+        match_source: "pdd_short_url",
+        link: rawUrl,
+        resolved_query: rawUrl,
+      });
+    }
+  }
+
+  // 1b. 若传入拼多多商品链接或短链（白名单校验），通过官方 zs.unit.url.gen 精准换取短链与 goods_sign
   if (!goodsSign && rawUrl && isAllowedHost(rawUrl, PDD_ALLOWED_HOSTS)) {
     const zs = await callPddApi("pdd.ddk.goods.zs.unit.url.gen", { pid, source_url: rawUrl });
     const zData = zs?.goods_zs_unit_generate_response || {};
@@ -1340,7 +1356,7 @@ async function fetchOfficialPdd(query, titleHint, env, fetchImpl, cache = null, 
     resolvedLink = String(zData.short_url || zData.mobile_short_url || zData.multi_group_mobile_short_url || "").trim();
   }
 
-  // 2. 拥有精准 goods_sign：直查 pdd.ddk.goods.detail（exact_item）
+  // 2. 拥有精准 goods_sign：优先直查 goods.detail；若遇 40009（zs 派生 sign），用 zs 返回短链查 goods.search 精准命中唯一原单品
   if (goodsSign) {
     const cachedBySign = cache ? cache.get(`price:${pddStableKey(goodsSign)}`) : null;
     if (cachedBySign) return { ...cachedBySign, cached: true };
@@ -1357,6 +1373,18 @@ async function fetchOfficialPdd(query, titleHint, env, fetchImpl, cache = null, 
         match_source: matchSource,
         link: resolvedLink,
       });
+    }
+    if (resolvedLink && isAllowedHost(resolvedLink, PDD_ALLOWED_HOSTS)) {
+      const srchZs = await callPddApi("pdd.ddk.goods.search", { pid, keyword: resolvedLink, page: "1", page_size: "10" });
+      const zList = Array.isArray(srchZs?.goods_search_response?.goods_list) ? srchZs.goods_search_response.goods_list : [];
+      if (zList.length === 1) {
+        return buildPddPricePayload(zList[0], rawUrl, {
+          track_mode: "exact_item",
+          match_source: "pdd_zs_search",
+          link: resolvedLink,
+          resolved_query: resolvedLink,
+        });
+      }
     }
   }
 
