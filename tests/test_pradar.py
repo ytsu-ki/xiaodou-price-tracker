@@ -166,6 +166,7 @@ class PradarUnitTests(unittest.TestCase):
         ]
         self.assertIsNone(self.mod._select_best_deal(ssd_deals, "致态 TiPlus7100 2TB", ["致态", "7100"], [], "2TB", False))
         self.assertIsNone(self.mod._select_best_deal(ssd_deals, "致态 TiPlus7100 2TB", ["致态", "TiPlus7100"], [], "2TB", False))
+        self.assertIsNone(self.mod._select_best_deal(ssd_deals, "致态 TiPlus7100 2TB 固态硬盘", [], [], "", False))
         iphone_deals = [
             {"title": "苹果 iPhone 16e 128GB 黑色 3999元", "cents": 399900, "worthy": 5, "unworthy": 0, "link": "https://a"},
             {"title": "苹果 iPhone16Pro 256GB 白色 6999元", "cents": 699900, "worthy": 5, "unworthy": 0, "link": "https://b"},

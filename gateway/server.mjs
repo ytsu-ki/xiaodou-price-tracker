@@ -28,8 +28,7 @@ const DEFAULT_ZTK_TB_URLS = [
   "https://api.zhetaoke.com:10001/api/open_gaoyongzhuanlian_tkl.ashx",
 ];
 const DEFAULT_ZTK_TB_ID_URL = "https://api.zhetaoke.com:10001/api/open_gaoyongzhuanlian.ashx";
-// shortcut: 折淘客京东联盟接口默认走官方 20000 端口，若官方开通 HTTPS 端口可通过 ZTK_JD_URL 覆盖
-const DEFAULT_ZTK_JD_URL = "http://api.zhetaoke.com:20000/api/open_jing_union_open_goods_query.ashx";
+const DEFAULT_ZTK_JD_URL = "https://api.zhetaoke.com:10001/api/open_jing_union_open_goods_query.ashx";
 const DEFAULT_ZTK_DEALS_URL = "https://api.zhetaoke.com:10001/api/api_all.ashx";
 const DEFAULT_SMZDM_API =
   "https://api.smzdm.com/v1/list?keyword={keyword}&type=good_price&category_id=&brand_id=&mall_id=&order=time&limit=20&offset=0";
@@ -264,9 +263,29 @@ export function extractJdSkuId(text) {
   return "";
 }
 
+export function isJdDynamicItemId(val) {
+  return /^[A-Za-z0-9]{12,}_[A-Za-z0-9]{8,}$/.test(String(val || "").trim());
+}
+
+export function extractJdItemId(text) {
+  const s = String(text || "").trim();
+  const mDetail = s.match(/(?:jingfen\.jd\.com\/detail\/|[?&]itemId=)([A-Za-z0-9]{12,}_[A-Za-z0-9]{8,})/i);
+  if (mDetail) return mDetail[1];
+  if (isJdDynamicItemId(s)) return s;
+  return "";
+}
+
+function jdStableKey(id) {
+  const s = String(id || "").trim();
+  if (!s) return "";
+  return isJdDynamicItemId(s) ? `jd:${s.split("_").pop()}` : `jd:${s}`;
+}
+
 export function extractItemKey(platform, query) {
   const s = String(query || "").trim();
   if (platform === "jd") {
+    const itemId = extractJdItemId(s);
+    if (itemId) return jdStableKey(itemId);
     const sku = extractJdSkuId(s);
     return sku ? `jd:${sku}` : "";
   }
@@ -496,12 +515,13 @@ const TB_CONTEXT_ACCESSORY_RULES = [
 ];
 const TB_UPGRADE_HIJACK_RE = /[A-Za-z0-9._-]{2,20}\s*(?:升级版|升级款|替代款?)/gi;
 const TB_NOISE_WORDS = [
-  "二手", "99新", "95新", "9成新", "官翻", "翻新", "开箱机", "资源机", "样机", "展示机", "准新",
+  "二手", "99新", "95新", "90新", "85新", "9成新", "8成新", "官翻", "翻新", "开箱机", "资源机", "样机", "展示机", "准新",
   "官换", "工包", "后封",
   "仅定金", "预售定金", "空盒", "试用装", "小样", "体验装", "替换装", "单只装", "维修",
   "手机租", "双卡双待租", "租机", "租赁", "以租代购", "仅激活", "华强北", "平替",
 ];
-const TB_OPEN_BOX_RE = /(?<!未)(?:拆包|拆封)/;
+const TB_OPEN_BOX_RE = /(?<!未)(?:拆包|拆封)|[789]\d?成新|拍拍二手|二手自营/;
+const NOISE_SHOP_RE = /(?:二手|拍拍|回收|租机|租赁)/;
 const TB_COMPAT_RE =
   /(?:适用于?|适配于?)\s*(?:苹果|华为|小米|索尼|戴森|任天堂|三星|荣耀|OPPO|VIVO|apple|iphone|ipad|watch|iwatch|airpods|switch|kindle|mate|redmi|hd\d|a7m|米家|海尔)/i;
 const TB_VARIANT_MODIFIERS = ["pro max", "pro+", "ultra", "max", "plus", "mini", "lite", "air", "se", "fe", "至尊版", "青春版", "活力版", "note"];
@@ -579,9 +599,10 @@ function isSubset(sub, sup) {
   return true;
 }
 
-function isTaobaoCandidateCompatible(userTitle, candTitle) {
+function isTaobaoCandidateCompatible(userTitle, candTitle, candShop = "") {
   const ql = String(userTitle || "").toLowerCase();
   const cand = String(candTitle || "");
+  const shop = String(candShop || "");
   const matchCand = cand.replace(TB_UPGRADE_HIJACK_RE, " ");
   const cl = matchCand.toLowerCase();
   const clCompact = cl.replace(/\s+/g, "");
@@ -590,12 +611,28 @@ function isTaobaoCandidateCompatible(userTitle, candTitle) {
     if (cand.includes(word) && !ql.includes(word) && !safeRe.test(cand)) return false;
   }
   if (TB_NOISE_WORDS.some((w) => cand.includes(w) && !ql.includes(w))) return false;
-  if (!ql.includes("拆包") && !ql.includes("拆封") && TB_OPEN_BOX_RE.test(cand)) return false;
+  if (!ql.includes("拆包") && !ql.includes("拆封") && !ql.includes("二手") && !ql.includes("成新") && TB_OPEN_BOX_RE.test(cand)) return false;
+  if (shop && !ql.includes("二手") && !ql.includes("拍拍") && !ql.includes("租") && NOISE_SHOP_RE.test(shop)) return false;
   if (!ql.includes("适用") && !ql.includes("适配") && TB_COMPAT_RE.test(cand)) return false;
 
   const qSlots = extractSlotsJs(userTitle);
   const cSlots = extractSlotsJs(candTitle);
   if (!isSubset(qSlots.numUnits, cSlots.numUnits)) return false;
+  // 防京东/淘宝多规格堆砌标题（如 "1T 2T 4TB ... 实际SKU 1TB"）：若候选含多个同级容量且末尾容量不等于目标容量则拒绝
+  const storageTokens = [...cl.matchAll(/(?<!\d)(\d+(?:\.\d+)?)\s*(tb|t|gb|g)(?![a-z])/g)]
+    .map((m) => {
+      const n = Number(m[1]);
+      const u = m[2] === "t" || m[2] === "tb" ? "tb" : "gb";
+      return u === "tb" || n >= 64 ? `${m[1]}${u}` : "";
+    })
+    .filter(Boolean);
+  const distinctStorage = new Set(storageTokens);
+  if (distinctStorage.size >= 2) {
+    const qStorage = [...qSlots.numUnits].filter((x) => x.endsWith("tb") || (x.endsWith("gb") && Number(x.slice(0, -2)) >= 64));
+    if (qStorage.length === 1 && storageTokens[storageTokens.length - 1] !== qStorage[0]) {
+      return false;
+    }
+  }
   if (!isSubset(qSlots.sizes, cSlots.sizes)) return false;
   if (!isSubset(qSlots.variants, cSlots.variants)) return false;
   const exclusiveExtras = ["pro max", "pro+", "ultra", "plus", "mini", "lite", "至尊版", "青春版", "note"];
@@ -651,6 +688,8 @@ function parseZtkTaobaoItem(raw, fallbackLink, fallbackKey = "", extra = {}) {
 }
 
 async function resolveJdSkuId(query, fetchImpl) {
+  const directItem = extractJdItemId(query);
+  if (directItem) return directItem;
   const direct = extractJdSkuId(query);
   if (direct) return direct;
   const mUrl = String(query || "").match(/https?:\/\/[^\s<>\"'\]）)】)]+/);
@@ -682,7 +721,7 @@ async function resolveJdSkuId(query, fetchImpl) {
       try {
         const nextUrl = new URL(loc, currentUrl).toString();
         if (!isAllowedHost(nextUrl, JD_ALLOWED_HOSTS)) return "";
-        const found = extractJdSkuId(nextUrl);
+        const found = extractJdItemId(nextUrl) || extractJdSkuId(nextUrl);
         if (found) return found;
         currentUrl = nextUrl;
         continue;
@@ -694,7 +733,7 @@ async function resolveJdSkuId(query, fetchImpl) {
     // 兼容未传 redirect:"manual" 行为的测试桩或 200 最终页
     const finalUrl = resp?.url || currentUrl;
     if (finalUrl && isAllowedHost(finalUrl, JD_ALLOWED_HOSTS)) {
-      const found = extractJdSkuId(finalUrl);
+      const found = extractJdItemId(finalUrl) || extractJdSkuId(finalUrl);
       if (found) {
         try {
           await resp.body?.cancel?.();
@@ -710,12 +749,12 @@ async function resolveJdSkuId(query, fetchImpl) {
       const htmlText = (await resp.text()).slice(0, 32768);
       const mJs = htmlText.match(/(?:var\s+(?:hrl|url)\s*=|location\.href\s*=)\s*['"](https?:\/\/[^'"]+)['"]/i);
       if (mJs && isAllowedHost(mJs[1], JD_ALLOWED_HOSTS)) {
-        const jsSku = extractJdSkuId(mJs[1]);
+        const jsSku = extractJdItemId(mJs[1]) || extractJdSkuId(mJs[1]);
         if (jsSku) return jsSku;
         currentUrl = mJs[1];
         continue;
       }
-      const mBodySku = extractJdSkuId(htmlText);
+      const mBodySku = extractJdItemId(htmlText) || extractJdSkuId(htmlText);
       if (mBodySku) return mBodySku;
     } catch {
       return "";
@@ -763,7 +802,7 @@ async function resolveTaobaoEncryptedIdByTitle(title, env, fetchImpl) {
       for (const it of items) {
         if (!it?.tao_id) continue;
         const candTitle = stripHtml(String(it.tao_title || it.jianjie || it.title || "").replace(/&apos;/gi, "'"));
-        const compat = isTaobaoCandidateCompatible(title, candTitle);
+        const compat = isTaobaoCandidateCompatible(title, candTitle, String(it.shop_title || it.nick || ""));
         if (!compat) continue;
         const score = Math.max(titleSimilarity(title, candTitle), titleSimilarity(title, stripHtml(String(it.title || ""))));
         const minScore = compat.hasModel ? 0.45 : 0.65;
@@ -860,88 +899,7 @@ function isCouponActive(cp, nowMs = Date.now()) {
   return true;
 }
 
-async function fetchZhetaokeJd(query, env, fetchImpl, cache = null, readiness = null) {
-  const appkey = (env.ZTK_APPKEY || "").trim();
-  if (!appkey) return null;
-
-  const skuId = await resolveJdSkuId(query, fetchImpl);
-  if (!skuId) {
-    const err = new Error("无法提取京东单品 SKU ID，将自动转为全网同款好价监控");
-    err.statusCode = 422;
-    err.exact = false;
-    throw err;
-  }
-
-  const cachedBySku = cache ? cache.get(`price:jd:${skuId}`) : null;
-  if (cachedBySku) return { ...cachedBySku, cached: true };
-
-  const jdBase = (env.ZTK_JD_URL || DEFAULT_ZTK_JD_URL).trim();
-  const unionId = (env.ZTK_JD_UNION_ID || env.JD_UNION_ID || "").trim();
-  const params = new URLSearchParams({ appkey, pageIndex: "1", pageSize: "5", skuIds: skuId });
-  if (unionId) params.set("unionId", unionId);
-
-  const resp = await fetchImpl(`${jdBase}?${params.toString()}`, {
-    headers: { "User-Agent": "PriceRadar-Gateway/1.0" },
-    signal: AbortSignal.timeout(UPSTREAM_TIMEOUT_MS),
-  });
-  if (!resp.ok) {
-    const msg = `Zhetaoke JD HTTP ${resp.status}`;
-    if (readiness) readiness.jd = { ok: false, error: msg, checked_at: Date.now() };
-    const err = new Error(msg);
-    err.statusCode = 502;
-    throw err;
-  }
-  const raw = await resp.json();
-
-  // 透传折淘客/京东联盟真实错误码（如 status:301 "unionId不能为空"），绝不静默伪装成“无佣金”
-  if (raw?.status !== undefined && Number(raw.status) !== 200 && !raw?.jd_union_open_goods_query_responce && !raw?.jd_union_open_goods_query_response) {
-    const upMsg = String(raw?.content || raw?.msg || `Zhetaoke JD status ${raw.status}`).trim();
-    if (readiness) readiness.jd = { ok: false, error: upMsg, checked_at: Date.now() };
-    const err = new Error(`京东上游错误: ${upMsg}`);
-    err.statusCode = /unionId|appkey|权限|授权/i.test(upMsg) ? 503 : 502;
-    err.exact = false;
-    throw err;
-  }
-
-  let inner = raw;
-  const respBox = raw?.jd_union_open_goods_query_responce || raw?.jd_union_open_goods_query_response || raw;
-  const wrapped = respBox?.queryResult ?? respBox?.result;
-  if (typeof wrapped === "string") {
-    try {
-      inner = JSON.parse(wrapped);
-    } catch {
-      inner = raw;
-    }
-  } else if (wrapped && typeof wrapped === "object") {
-    inner = wrapped;
-  }
-
-  if (inner?.code !== undefined && Number(inner.code) !== 200 && Number(inner.code) !== 0) {
-    const upMsg = String(inner?.message || inner?.msg || `JD Union code ${inner.code}`).trim();
-    if (readiness) readiness.jd = { ok: false, error: upMsg, checked_at: Date.now() };
-    const err = new Error(`京东联盟错误(${inner.code}): ${upMsg}`);
-    err.statusCode = 502;
-    err.exact = false;
-    throw err;
-  }
-
-  if (readiness) readiness.jd = { ok: true, error: "", checked_at: Date.now() };
-
-  const list = Array.isArray(inner?.data)
-    ? inner.data
-    : Array.isArray(inner?.data?.list)
-      ? inner.data.list
-      : Array.isArray(inner?.content)
-        ? inner.content
-        : [];
-  const item = list.find((x) => String(x?.skuId || "") === skuId) || list[0];
-  if (!item) {
-    const err = new Error("京东联盟未查到该单品（可能无推广佣金）");
-    err.statusCode = 422;
-    err.exact = false;
-    throw err;
-  }
-
+function buildJdPricePayload(item, fallbackId, extra = {}) {
   const pInfo = item.priceInfo || {};
   const originPrice = toPosNum(pInfo.price) || toPosNum(pInfo.lowestPrice);
   let price = toPosNum(pInfo.lowestCouponPrice) || toPosNum(pInfo.lowestPrice) || originPrice || pickPrice(item);
@@ -969,26 +927,216 @@ async function fetchZhetaokeJd(query, env, fetchImpl, cache = null, readiness = 
     throw err;
   }
 
+  const itemId = String(item.itemId || "").trim();
   let link = item.materialUrl || "";
   if (link && !/^https?:\/\//i.test(link)) {
     link = `https://${link.replace(/^\/+/, "")}`;
   }
-  if (!link) link = `https://item.jd.com/${skuId}.html`;
+  if (!link) {
+    link = isJdDynamicItemId(itemId)
+      ? `https://jingfen.jd.com/detail/${itemId}.html`
+      : `https://item.jd.com/${fallbackId}.html`;
+  }
+
+  let shop = String(item.shopInfo?.shopName || "").trim();
+  if (item.owner === "g" && !/自营/.test(shop)) {
+    shop = shop ? `${shop}（京东自营）` : "京东自营";
+  }
+  const warnings = [...(extra.warnings || [])];
+  if (extra.track_mode === "title_matched") {
+    const shopNote = shop ? `【${shop}】` : "京东联盟商品库";
+    warnings.push(`京东数字链接已通过标题与规格核验匹配到${shopNote}，若原链接含多规格可能为起步价`);
+  }
 
   return makePricePayload({
-    item_key: `jd:${skuId}`,
+    item_key: jdStableKey(itemId || fallbackId),
+    resolved_query: isJdDynamicItemId(itemId) ? itemId : "",
     platform: "jd",
-    track_mode: "exact_item",
-    match_source: "jd_sku",
+    track_mode: extra.track_mode || "exact_item",
+    match_source: extra.match_source || "jd_sku",
     actual_price: price,
     origin_price: Math.max(originPrice || price, price),
     currency: "CNY",
     stock: "unknown",
     supports_stock: false,
     title: String(item.skuName || pickTitle(item) || "").trim(),
+    shop,
     link,
     caveats,
+    warnings,
   });
+}
+
+function extractJdList(inner) {
+  if (Array.isArray(inner?.data)) return inner.data;
+  if (Array.isArray(inner?.data?.list)) return inner.data.list;
+  if (Array.isArray(inner?.content)) return inner.content;
+  return [];
+}
+
+async function fetchZhetaokeJd(query, titleHint, env, fetchImpl, cache = null, readiness = null) {
+  const appkey = (env.ZTK_APPKEY || "").trim();
+  if (!appkey) return null;
+
+  const id = await resolveJdSkuId(query, fetchImpl);
+  const title = (titleHint || extractTaobaoShareTitle(query) || "").trim();
+  if (!id && !title) {
+    const err = new Error("无法提取京东单品 SKU ID，将自动转为全网同款好价监控");
+    err.statusCode = 422;
+    err.exact = false;
+    throw err;
+  }
+
+  const isDynamic = isJdDynamicItemId(id);
+  if (id && (isDynamic || !title)) {
+    const cachedById = cache ? cache.get(`price:${jdStableKey(id)}`) : null;
+    if (cachedById) return { ...cachedById, cached: true };
+  }
+
+  const jdBase = (env.ZTK_JD_URL || DEFAULT_ZTK_JD_URL).trim();
+  const unionId = (env.ZTK_JD_UNION_ID || env.JD_UNION_ID || "").trim();
+
+  async function callJdApi(extraParams) {
+    const params = new URLSearchParams({ appkey, ...extraParams });
+    if (unionId) params.set("unionId", unionId);
+    const resp = await fetchImpl(`${jdBase}?${params.toString()}`, {
+      headers: { "User-Agent": "PriceRadar-Gateway/1.0" },
+      signal: AbortSignal.timeout(UPSTREAM_TIMEOUT_MS),
+    });
+    if (!resp.ok) {
+      const msg = `Zhetaoke JD HTTP ${resp.status}`;
+      if (readiness) readiness.jd = { ok: false, error: msg, checked_at: Date.now() };
+      const err = new Error(msg);
+      err.statusCode = 502;
+      throw err;
+    }
+    const raw = await resp.json();
+    if (raw?.status !== undefined && Number(raw.status) !== 200 && !raw?.jd_union_open_goods_query_responce && !raw?.jd_union_open_goods_query_response) {
+      const upMsg = String(raw?.content || raw?.msg || `Zhetaoke JD status ${raw.status}`).trim();
+      if (readiness) readiness.jd = { ok: false, error: upMsg, checked_at: Date.now() };
+      const err = new Error(`京东上游错误: ${upMsg}`);
+      err.statusCode = /unionId|appkey|权限|授权/i.test(upMsg) ? 503 : 502;
+      err.exact = false;
+      throw err;
+    }
+    let inner = raw;
+    const respBox = raw?.jd_union_open_goods_query_responce || raw?.jd_union_open_goods_query_response || raw;
+    const wrapped = respBox?.queryResult ?? respBox?.result;
+    if (typeof wrapped === "string") {
+      try {
+        inner = JSON.parse(wrapped);
+      } catch {
+        inner = raw;
+      }
+    } else if (wrapped && typeof wrapped === "object") {
+      inner = wrapped;
+    }
+    return inner;
+  }
+
+  // 1. 新版京东联盟动态 itemId（jingfen.jd.com 或已解析的 resolved_query）：精准单品直查
+  if (isDynamic) {
+    const inner = await callJdApi({ itemIds: id, sceneId: "1", pageIndex: "1", pageSize: "5" });
+    if (inner?.code !== undefined && Number(inner.code) !== 200 && Number(inner.code) !== 0) {
+      const upMsg = String(inner?.message || inner?.msg || `JD Union code ${inner.code}`).trim();
+      if (readiness) readiness.jd = { ok: false, error: upMsg, checked_at: Date.now() };
+      const err = new Error(`京东联盟错误(${inner.code}): ${upMsg}`);
+      err.statusCode = 502;
+      err.exact = false;
+      throw err;
+    }
+    if (readiness) readiness.jd = { ok: true, error: "", checked_at: Date.now() };
+    const item = extractJdList(inner)[0];
+    if (!item) {
+      const err = new Error("京东联盟未查到该单品（可能无推广佣金）");
+      err.statusCode = 422;
+      err.exact = false;
+      throw err;
+    }
+    return buildJdPricePayload(item, id, { track_mode: "exact_item", match_source: "jd_item_id" });
+  }
+
+  // 2. 纯数字 SKU ID：优先尝试直查；若遇京东 2024.12+ 停用数字 SKUID（code: 411），转严格标题+规格核验匹配
+  let hitNumericDeprecation = false;
+  if (id) {
+    const inner = await callJdApi({ skuIds: id, pageIndex: "1", pageSize: "5" });
+    const innerCode = inner?.code !== undefined ? Number(inner.code) : 200;
+    const innerMsg = String(inner?.message || inner?.msg || "").trim();
+    if (innerCode === 411 || /不支持入参京东SKUID|仅支持完整的联盟商品ID/i.test(innerMsg)) {
+      hitNumericDeprecation = true;
+      if (readiness) readiness.jd = { ok: true, error: "", checked_at: Date.now() };
+    } else if (innerCode !== 200 && innerCode !== 0) {
+      if (readiness) readiness.jd = { ok: false, error: innerMsg || `JD Union code ${innerCode}`, checked_at: Date.now() };
+      const err = new Error(`京东联盟错误(${innerCode}): ${innerMsg || `JD Union code ${innerCode}`}`);
+      err.statusCode = 502;
+      err.exact = false;
+      throw err;
+    } else {
+      if (readiness) readiness.jd = { ok: true, error: "", checked_at: Date.now() };
+      const list = extractJdList(inner);
+      const item = list.find((x) => String(x?.skuId || "") === id) || list[0];
+      if (item) {
+        return buildJdPricePayload(item, id, { track_mode: "exact_item", match_source: "jd_sku" });
+      }
+      if (!title) {
+        const err = new Error("京东联盟未查到该单品（可能无推广佣金）");
+        err.statusCode = 422;
+        err.exact = false;
+        throw err;
+      }
+    }
+  }
+
+  // 3. 京东数字链接/分享文案：用与淘宝相同的严格规格/防串款/防二手核验换取动态 itemId（诚实标为 title_matched）
+  if (title) {
+    const queries = buildZtkSearchQueries(title);
+    let bestItem = null;
+    let bestScore = -1;
+    for (const kw of queries) {
+      if (kw.length < 2) continue;
+      const inner = await callJdApi({ keyword: kw, pageIndex: "1", pageSize: "10" });
+      const innerCode = inner?.code !== undefined ? Number(inner.code) : 200;
+      if (innerCode !== 200 && innerCode !== 0) {
+        const upMsg = String(inner?.message || inner?.msg || `JD Union code ${innerCode}`).trim();
+        if (readiness) readiness.jd = { ok: false, error: upMsg, checked_at: Date.now() };
+        const err = new Error(`京东联盟错误(${innerCode}): ${upMsg}`);
+        err.statusCode = 502;
+        err.exact = false;
+        throw err;
+      }
+      if (readiness) readiness.jd = { ok: true, error: "", checked_at: Date.now() };
+      const list = extractJdList(inner);
+      for (const cand of list) {
+        const candTitle = String(cand?.skuName || "").trim();
+        if (!candTitle) continue;
+        const compat = isTaobaoCandidateCompatible(title, candTitle, String(cand?.shopInfo?.shopName || ""));
+        if (!compat) continue;
+        const sim = titleSimilarity(title, candTitle);
+        const minScore = compat.hasModel ? 0.45 : 0.65;
+        if (sim < minScore) continue;
+        const selfBonus = cand?.owner === "g" ? 0.12 : 0;
+        const orderBonus = Math.min(0.05, Math.log10(1 + (Number(cand?.inOrderCount30Days) || 0)) * 0.015);
+        const total = sim + selfBonus + orderBonus;
+        if (total > bestScore) {
+          bestScore = total;
+          bestItem = cand;
+        }
+      }
+      if (bestScore >= 0.85) break;
+    }
+    if (bestItem) {
+      return buildJdPricePayload(bestItem, id || title, { track_mode: "title_matched", match_source: "title_search" });
+    }
+  }
+
+  const err = new Error(
+    hitNumericDeprecation && !title
+      ? "京东联盟已停用纯数字 SKU 直查，请附带商品标题或完整京东分享文案"
+      : "京东联盟未查到符合规格的可靠单品（可能无推广佣金或存在规格不匹配）"
+  );
+  err.statusCode = 422;
+  err.exact = false;
+  throw err;
 }
 
 function resolveUpstream(env, platform) {
@@ -1396,11 +1544,12 @@ export function createGateway(env = process.env, fetchImpl = globalThis.fetch) {
 
     const priceTtl = Number(env.CACHE_TTL_SEC || DEFAULT_PRICE_TTL_SEC);
     const isPlainNumericTb = platform === "taobao" && /^https?:\/\/(?:item\.taobao|detail\.tmall)\.com\/item\.htm\?id=\d+$/i.test(query);
+    const isPlainNumericJd = platform === "jd" && Boolean(extractJdSkuId(query)) && !extractJdItemId(query);
     const itemKey = isEncryptedTaobaoId(query) && platform === "taobao"
       ? taobaoStableKey(query)
       : extractItemKey(platform, query);
-    const primaryCacheKey = isPlainNumericTb && titleHint
-      ? `price:tb_title:${itemKey}:${normalizeTitleForMatch(titleHint).slice(0, 32)}`
+    const primaryCacheKey = (isPlainNumericTb || isPlainNumericJd) && titleHint
+      ? `price:${platform}_title:${itemKey}:${normalizeTitleForMatch(titleHint).slice(0, 32)}`
       : (itemKey ? `price:${itemKey}` : `price:raw:${platform}:${query}`);
     const hit = cache.get(primaryCacheKey);
     if (hit) {
@@ -1413,7 +1562,7 @@ export function createGateway(env = process.env, fetchImpl = globalThis.fetch) {
         data = await fetchZhetaokeTaobao(query, titleHint, env, fetchImpl);
         readiness.taobao = { ok: true, error: "", checked_at: Date.now() };
       } else if (platform === "jd" && env.ZTK_APPKEY) {
-        data = await fetchZhetaokeJd(query, env, fetchImpl, cache, readiness);
+        data = await fetchZhetaokeJd(query, titleHint, env, fetchImpl, cache, readiness);
       } else {
         const { url: upTpl, key: upKey } = resolveUpstream(env, platform);
         if (!upTpl) {

@@ -129,12 +129,12 @@ CONTEXT_ACCESSORY_RULES = (
 # 剥离新品标题中蹭旧型号的写法（如 "Master4 ... Master3s升级版" / "XM5 ... xm4升级款"）
 UPGRADE_HIJACK_RE = re.compile(r"[A-Za-z0-9._-]{2,20}\s*(?:升级版|升级款|替代款?)", re.IGNORECASE)
 NOISE_ITEM_WORDS = (
-    "二手", "99新", "95新", "9成新", "官翻", "翻新", "开箱机", "资源机", "样机", "展示机", "准新",
+    "二手", "99新", "95新", "90新", "85新", "9成新", "8成新", "官翻", "翻新", "开箱机", "资源机", "样机", "展示机", "准新",
     "官换", "工包", "后封",
     "仅定金", "预售定金", "空盒", "试用装", "小样", "体验装", "替换装", "单只装", "维修",
     "手机租", "双卡双待租", "租机", "租赁", "以租代购", "仅激活", "华强北", "平替", "同款",
 )
-OPEN_BOX_RE = re.compile(r"(?<!未)(?:拆包|拆封)")
+OPEN_BOX_RE = re.compile(r"(?<!未)(?:拆包|拆封)|[789]\d?成新|拍拍二手|二手自营")
 # 仅拦截“适用/适配 + 品牌/机型”，避免误伤“全球电压适配”等正文参数
 COMPAT_ACCESSORY_RE = re.compile(
     r"(?:适用于?|适配于?)\s*(?:苹果|华为|小米|索尼|戴森|任天堂|三星|荣耀|OPPO|VIVO|apple|iphone|ipad|watch|iwatch|airpods|switch|kindle|mate|redmi|hd\d|a7m|米家|海尔|全自动)",
@@ -1438,6 +1438,8 @@ def _select_best_deal(
         if not q_slots["sizes"].issubset(t_slots["sizes"]):
             continue
         if not q_slots["variants"].issubset(t_slots["variants"]):
+            continue
+        if any(re.fullmatch(r"[a-z0-9._-]+", m) and not _token_in_text(m, match_t) for m in q_slots["models"]):
             continue
         if enforce_variant_excl:
             extra_vars = t_slots["variants"] - q_slots["variants"]

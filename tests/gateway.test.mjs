@@ -381,6 +381,146 @@ test("JD handles unionId readiness error, ignores expired coupons, supports JS/w
   const rJd = JSON.parse((await gwCoupon.handle({ url: "/v1/price?platform=jd&query=100012043978" })).body);
   assert.equal(seenUnionId, "20012345");
   assert.equal(rJd.data.actual_price, 2999);
+
+  // 5. JD 2024.12+ numeric SKU deprecation (code 411) falls back to verified title search -> dynamic itemId + exact follow-up
+  const seenParams = [];
+  const gwDyn = createGateway({ ZTK_APPKEY: "k", ZTK_JD_UNION_ID: "20012345", RATE_LIMIT_PER_MIN: "0" }, async (url) => {
+    const sp = new URL(url).searchParams;
+    seenParams.push(Object.fromEntries(sp.entries()));
+    if (sp.get("skuIds")) {
+      return mockResponse({
+        jd_union_open_goods_query_response: {
+          code: "0",
+          result: JSON.stringify({ code: 411, message: "未传入sceneId，不支持入参京东SKUID" }),
+        },
+      });
+    }
+    if (sp.get("keyword")) {
+      return mockResponse({
+        jd_union_open_goods_query_response: {
+          code: "0",
+          result: JSON.stringify({
+            code: 200,
+            data: [
+              {
+                itemId: "AAAABBBBCCCCDDDD_USEDBAND99",
+                skuName: "【95成新】小米手环9 银色 NFC版",
+                priceInfo: { price: 149, lowestPrice: 149 },
+                materialUrl: "jingfen.jd.com/detail/AAAABBBBCCCCDDDD_USEDBAND99.html",
+                shopInfo: { shopName: "拍拍二手自营专区" },
+                owner: "g",
+              },
+              {
+                itemId: "AAAABBBBCCCCDDDD_WRONGSTUFF",
+                skuName: "小米手环9 128G 256G 512G 智能运动手环 128GB",
+                priceInfo: { price: 159, lowestPrice: 159 },
+                materialUrl: "jingfen.jd.com/detail/AAAABBBBCCCCDDDD_WRONGSTUFF.html",
+                shopInfo: { shopName: "多规格混标店" },
+                owner: "p",
+              },
+              {
+                itemId: "AAAABBBBCCCCDDDD_REALBAND99",
+                skuName: "小米手环9 智能运动手环 NFC版 黑色",
+                priceInfo: { price: 249, lowestPrice: 239, lowestCouponPrice: 229 },
+                materialUrl: "jingfen.jd.com/detail/AAAABBBBCCCCDDDD_REALBAND99.html",
+                shopInfo: { shopName: "小米京东自营旗舰店" },
+                owner: "g",
+                inOrderCount30Days: 5000,
+              },
+            ],
+          }),
+        },
+      });
+    }
+    if (sp.get("itemIds") === "AAAABBBBCCCCDDDD_REALBAND99" && sp.get("sceneId") === "1") {
+      return mockResponse({
+        jd_union_open_goods_query_response: {
+          code: "0",
+          result: JSON.stringify({
+            code: 200,
+            data: [
+              {
+                itemId: "AAAABBBBCCCCDDDD_REALBAND99",
+                skuName: "小米手环9 智能运动手环 NFC版 黑色",
+                priceInfo: { price: 249, lowestPrice: 229, lowestCouponPrice: 219 },
+                materialUrl: "jingfen.jd.com/detail/AAAABBBBCCCCDDDD_REALBAND99.html",
+                shopInfo: { shopName: "小米京东自营旗舰店" },
+                owner: "g",
+              },
+            ],
+          }),
+        },
+      });
+    }
+    return mockResponse({ status: 301, content: "unexpected" });
+  });
+
+  const rFallback = await gwDyn.handle({
+    url: `/v1/price?platform=jd&query=${encodeURIComponent("https://item.jd.com/100012043978.html")}&title=${encodeURIComponent("小米手环9 NFC版")}`,
+  });
+  assert.equal(rFallback.status, 200);
+  const dFallback = JSON.parse(rFallback.body).data;
+  assert.equal(dFallback.track_mode, "title_matched");
+  assert.equal(dFallback.actual_price, 229);
+  assert.equal(dFallback.resolved_query, "AAAABBBBCCCCDDDD_REALBAND99");
+  assert.equal(dFallback.item_key, "jd:REALBAND99");
+  assert.equal(dFallback.shop, "小米京东自营旗舰店");
+  assert.equal(dFallback.warnings.length, 1);
+
+  // Follow-up tick using saved resolved_query (dynamic itemId) queries itemIds + sceneId=1 directly
+  const gwDyn2 = createGateway({ ZTK_APPKEY: "k", ZTK_JD_UNION_ID: "20012345", RATE_LIMIT_PER_MIN: "0" }, async (url) => {
+    const sp = new URL(url).searchParams;
+    assert.equal(sp.get("itemIds"), "AAAABBBBCCCCDDDD_REALBAND99");
+    assert.equal(sp.get("sceneId"), "1");
+    return mockResponse({
+      jd_union_open_goods_query_response: {
+        code: "0",
+        result: JSON.stringify({
+          code: 200,
+          data: [{
+            itemId: "AAAABBBBCCCCDDDD_REALBAND99",
+            skuName: "小米手环9 智能运动手环 NFC版 黑色",
+            priceInfo: { price: 249, lowestPrice: 219 },
+            materialUrl: "jingfen.jd.com/detail/AAAABBBBCCCCDDDD_REALBAND99.html",
+            shopInfo: { shopName: "小米京东自营旗舰店" },
+            owner: "g",
+          }],
+        }),
+      },
+    });
+  });
+  const rExact = await gwDyn2.handle({ url: "/v1/price?platform=jd&query=AAAABBBBCCCCDDDD_REALBAND99" });
+  assert.equal(rExact.status, 200);
+  const dExact = JSON.parse(rExact.body).data;
+  assert.equal(dExact.track_mode, "exact_item");
+  assert.equal(dExact.actual_price, 219);
+  assert.equal(dExact.item_key, "jd:REALBAND99");
+
+  // 6. Multi-capacity title stuffing ("1T 2T 4TB ... 1TB") rejected for 2TB query
+  const gwStuff = createGateway({ ZTK_APPKEY: "k", ZTK_JD_UNION_ID: "20012345", RATE_LIMIT_PER_MIN: "0" }, async (url) => {
+    const sp = new URL(url).searchParams;
+    if (sp.get("skuIds")) {
+      return mockResponse({ jd_union_open_goods_query_response: { code: "0", result: JSON.stringify({ code: 411, message: "不支持入参京东SKUID" }) } });
+    }
+    return mockResponse({
+      jd_union_open_goods_query_response: {
+        code: "0",
+        result: JSON.stringify({
+          code: 200,
+          data: [{
+            itemId: "AAAABBBBCCCCDDDD_STUFF1TB9",
+            skuName: "致态 TiPlus5000/7100 1T 2T 4TB 固态硬盘 致态TIPLUS7100 1T 1TB",
+            priceInfo: { price: 1384, lowestPrice: 1384 },
+            shopInfo: { shopName: "混标数码店" },
+          }],
+        }),
+      },
+    });
+  });
+  const rStuff = await gwStuff.handle({
+    url: `/v1/price?platform=jd&query=${encodeURIComponent("https://item.jd.com/100088888888.html")}&title=${encodeURIComponent("致态 TiPlus7100 2TB 固态硬盘")}`,
+  });
+  assert.equal(rStuff.status, 422);
 });
 
 test("Circuit breaker skips dead RSS fallback mirror on subsequent requests", async () => {
