@@ -1,0 +1,250 @@
+{
+  "description": "Labeled ground truth for 30 real SMZDM fixture groups, 8 Taobao title-search groups (6 real + 2 adversarial cross-model), and 2 Steam HTML fixtures.",
+  "smzdm_groups": {
+    "3c_iphone16pro_256g_raw": {
+      "expect_match": false,
+      "note": "Rows 0-2 are 手机租/仅激活/ProMax rental traps, rows 3-4 expired, row 5+ yuanchuang blog posts (#通用内容生产v27). Must NOT match any."
+    },
+    "3c_iphone16pro_256g_gp": {
+      "expect_match": false,
+      "note": "Rows 0-2 are 手机租/仅激活/ProMax rental traps, remaining are expired. Must NOT match any."
+    },
+    "3c_mate60pro_256g_raw": {
+      "expect_match": false,
+      "expect_stale_ref": true,
+      "stale_min_cents": 350000,
+      "stale_max_cents": 600000,
+      "forbidden_substrings": ["存储卡", "内存卡", "post.smzdm.com", "售罄", "过期"],
+      "note": "Row 4 (¥4949.1) is 373 days old (>14d TTL -> stale_reference only); row 3 (¥182.9 雷克沙存储卡), rows 1-2 (售罄), row 0 (过期), and blog posts must be rejected."
+    },
+    "3c_mate60pro_256g_gp": {
+      "expect_match": false,
+      "expect_stale_ref": true,
+      "stale_min_cents": 350000,
+      "stale_max_cents": 600000,
+      "forbidden_substrings": ["存储卡", "内存卡", "售罄", "过期"],
+      "note": "Row 4 (¥4949.1) is 373 days old (>14d TTL -> stale_reference only); row 3 (¥182.9 雷克沙存储卡) is an accessory trap."
+    },
+    "3c_xiaomi15_16_512": {
+      "expect_match": false,
+      "note": "Rows 0-9 sold out, row 11 expired, row 10 is 红米 Note 15 Pro+ (NOT 小米15). Must return no_match."
+    },
+    "3c_macbook_air_16_512": {
+      "expect_match": true,
+      "min_valid_cents": 650000,
+      "max_valid_cents": 900000,
+      "forbidden_substrings": ["过期"],
+      "note": "Row 1 (¥7436.65 教育优惠) or Row 2 (¥8074.15 clean) are valid MacBook Air 16G 512G."
+    },
+    "3c_redmi_k80_5g": {
+      "expect_match": true,
+      "min_valid_cents": 150000,
+      "max_valid_cents": 280000,
+      "forbidden_substrings": ["至尊版", "售罄", "过期"],
+      "note": "Row 1 (¥2124.15 红米 K80 5G手机 12GB+256GB) is valid; row 0 is 至尊版 (variant mismatch)."
+    },
+    "acc_sony_xm5": {
+      "expect_match": true,
+      "min_valid_cents": 90000,
+      "max_valid_cents": 200000,
+      "forbidden_substrings": ["过期", "保护套", "耳机壳"],
+      "note": "Rows 1-4 (¥1109.25 ~ ¥1290.6) are real active Sony WH-1000XM5 headphones; row 0 is expired."
+    },
+    "acc_miband9": {
+      "expect_match": false,
+      "note": "Row 0 is 小米 10 Pro 手环 (wrong generation), rows 1-4+ are 表带/腕带/充电器/保护膜 accessories. Must NOT match."
+    },
+    "acc_switch": {
+      "expect_match": true,
+      "min_valid_cents": 120000,
+      "max_valid_cents": 320000,
+      "forbidden_substrings": ["手柄", "显示器", "便携屏", "副屏", "投影仪", "火焰纹章", "游戏盒装", "NS2游戏"],
+      "note": "Row 0 (¥1969.21 任天堂 国行版 Switch游戏主机) is valid (note: title has '游戏主机', check we don't forbid '游戏主机'—only standalone game cartridges/accessories)."
+    },
+    "acc_airpods_pro2": {
+      "expect_match": false,
+      "note": "All 12 rows are 清洁笔/华强北/萨勒芬妮/艾勒丝汀 knockoffs or 保护套 accessories. Must NOT match."
+    },
+    "acc_watch_se": {
+      "expect_match": true,
+      "min_valid_cents": 100000,
+      "max_valid_cents": 220000,
+      "forbidden_substrings": ["手表膜", "保护膜", "适用S12", "米兰尼斯", "过期"],
+      "note": "Row 0 (¥1699.15) & Row 3 (¥1613.3 苹果 Watch SE 3) are real Apple Watch SE; rows 1,2,4 are films/bands."
+    },
+    "app_haier_washer": {
+      "expect_match": true,
+      "min_valid_cents": 45000,
+      "max_valid_cents": 120000,
+      "forbidden_substrings": ["配件", "底盘", "转盘"],
+      "note": "Row 0 (¥620 租房家用 — NOT rental!) and rows 2-4 (¥609.61–¥679.15) are real washers; row 1 (¥23 底盘配件) must be rejected."
+    },
+    "app_dyson_dryer": {
+      "expect_match": true,
+      "min_valid_cents": 140000,
+      "max_valid_cents": 350000,
+      "forbidden_substrings": ["过期", "翻新", "收纳包", "风嘴"],
+      "note": "Row 4 (¥1899 戴森 HD19 全球电压适配 电吹风) is valid active Dyson hair dryer."
+    },
+    "app_mijia_purifier4pro": {
+      "expect_match": true,
+      "min_valid_cents": 45000,
+      "max_valid_cents": 120000,
+      "forbidden_substrings": ["滤芯", "lite", "Lite"],
+      "note": "Row 1 (¥584 米家 AC-M15-SC 空气净化器 4 Pro) is real purifier; rows 0,4 (滤芯) and rows 2,3 (4 lite) must be rejected."
+    },
+    "app_midea_ac": {
+      "expect_match": true,
+      "min_valid_cents": 150000,
+      "max_valid_cents": 350000,
+      "forbidden_substrings": ["华凌", "过期"],
+      "note": "Rows 0,2,4 (¥2071.03–¥2708.27 美的 1.5匹/1.5p 空调) are valid; row 1 is 华凌 (different brand)."
+    },
+    "app_panasonic_dryer": {
+      "expect_match": true,
+      "min_valid_cents": 10000,
+      "max_valid_cents": 150000,
+      "forbidden_substrings": ["过期"],
+      "note": "Rows 0,1,3,4 (¥129–¥1198 松下电吹风) are valid."
+    },
+    "wear_nike_42": {
+      "expect_match": true,
+      "min_valid_cents": 25000,
+      "max_valid_cents": 70000,
+      "forbidden_substrings": ["38码", "41码", "过期"],
+      "note": "Rows 4,7,10,11 (¥356–¥528 42码) are valid; rows 1 (Pegasus 42 38码) and 2,3,6 (41码) must be rejected."
+    },
+    "wear_uniqlo_L": {
+      "expect_match": false,
+      "note": "Only row 0 is JEANSWEST 真维斯 '优衣库同款' knockoff. Must NOT match."
+    },
+    "wear_asics_42": {
+      "expect_match": false,
+      "expect_stale_ref": true,
+      "stale_min_cents": 25000,
+      "stale_max_cents": 50000,
+      "forbidden_substrings": ["过期"],
+      "note": "Row 1 (¥337 亚瑟士 42码) is 69 days old (>14d TTL -> stale_reference only); row 0 (¥203) is expired."
+    },
+    "wear_bosideng_xl": {
+      "expect_match": false,
+      "note": "Rows 1,4 with XL are expired; active rows 0,2 do not specify XL size. Strict precision expects no_match (or if active XL exists in rows 5..11, check)."
+    },
+    "cons_vinda_24": {
+      "expect_match": true,
+      "min_valid_cents": 2000,
+      "max_valid_cents": 7000,
+      "forbidden_substrings": ["需买3件", "需买4件"],
+      "note": "single_only=True: rows 0,3 (需买3件/4件) must be excluded; single-buy 24包 rows (¥26.9–¥59) must NOT be falsely rejected as multi-buy!"
+    },
+    "cons_satine_2box": {
+      "expect_match": true,
+      "min_valid_cents": 4500,
+      "max_valid_cents": 10000,
+      "forbidden_substrings": ["需买2件"],
+      "note": "single_only=True: 2箱 single-purchase rows (¥49.92–¥75) are valid; row 3 (需买2件) must be excluded."
+    },
+    "cons_bluemoon": {
+      "expect_match": true,
+      "min_valid_cents": 300,
+      "max_valid_cents": 12000,
+      "forbidden_substrings": ["替换装"],
+      "note": "single_only=True: real laundry detergent rows exist; row 2 has 替换装 (noise word)."
+    },
+    "cons_qingfeng_27": {
+      "expect_match": true,
+      "min_valid_cents": 4000,
+      "max_valid_cents": 6000,
+      "forbidden_substrings": ["需买2件", "过期"],
+      "note": "single_only=True: rows 0,1 (需买2件) and row 4 (过期) must be excluded; rows 2,3 (¥47.82/¥48.79 27卷) are valid."
+    },
+    "cons_nongfu_24": {
+      "expect_match": true,
+      "min_valid_cents": 1200,
+      "max_valid_cents": 11000,
+      "forbidden_substrings": ["48瓶", "过期"],
+      "note": "Rows with 24瓶 (including ¥16.44 550ml*24瓶) are valid; row 2 (48瓶) and row 4 (过期) must be rejected."
+    },
+    "niche_kindle_pw5": {
+      "expect_match": false,
+      "note": "All rows are >200 days old (pub 1776949633 vs captured 1796259xxx) or 保护套 accessories. Under freshness window (<=14d), must reject stale deals."
+    },
+    "niche_canon_r6m2": {
+      "expect_match": true,
+      "min_valid_cents": 900000,
+      "max_valid_cents": 1300000,
+      "forbidden_substrings": ["过期"],
+      "note": "Row 1 (¥10998 3 days old) is valid active Canon R6 Mark II; row 0 (¥9498) is expired."
+    },
+    "niche_lego_42143": {
+      "expect_match": true,
+      "min_valid_cents": 250000,
+      "max_valid_cents": 350000,
+      "forbidden_substrings": ["过期"],
+      "note": "Row 0 (¥2979, ~11.7 days old) is active (valid under 14d TTL, stale under 7d TTL); rows 2-4 are expired."
+    },
+    "niche_sony_a7m4": {
+      "expect_match": false,
+      "note": "Rows 0-2,5 are chargers/lenses (not A7M4 body), rows 3-4 are expired (and A7R4/lens). Must NOT match."
+    }
+  },
+  "taobao_title_groups": [
+    {
+      "id": "tb_iphone16pro_256g",
+      "expect_match": false,
+      "note": "Candidates are 资源机 Pro Max, 内存扩容维修, and 只有包装盒 — none is genuine iPhone 16 Pro 256G."
+    },
+    {
+      "id": "tb_sony_xm5",
+      "expect_match": true,
+      "expected_title_contains": "WH-1000XM5",
+      "note": "Real Sony WH-1000XM5 listings in catalog."
+    },
+    {
+      "id": "tb_miband9",
+      "expect_match": false,
+      "note": "All 10 candidates are 适用...表带/腕带 accessories."
+    },
+    {
+      "id": "tb_mygo_pen",
+      "expect_match": true,
+      "expected_title_contains": "MyGo",
+      "note": "Exact title match in catalog."
+    },
+    {
+      "id": "tb_uniqlo_hoodie",
+      "expect_match": false,
+      "note": "Catalog candidates do not confirm L码 or exact item (generic JP proxy listings, low similarity)."
+    },
+    {
+      "id": "tb_dyson_hd15",
+      "expect_match": true,
+      "forbidden_substrings": ["翻新", "开箱机", "收纳包", "风嘴", "官方配件"],
+      "note": "Item 0 (¥2370.29) is genuine HD15; items 1,3 (翻新/开箱机) and 2,4 (收纳包/风嘴) must be rejected."
+    },
+    {
+      "id": "tb_adv_256g_vs_128g",
+      "synthetic": true,
+      "user_title": "苹果 iPhone 16 Pro 256G 白色钛金属 国行正品",
+      "items": [
+        {"tao_id": "AAAABBBBCCCCDDDD-WRONG128G0001", "tao_title": "苹果 iPhone 16 Pro 128G 白色钛金属 国行正品", "title": "苹果 iPhone 16 Pro 128G 白色钛金属 国行正品", "shop_title": "某第三方店", "quanhou_jiage": "6999", "size": "7499"}
+      ],
+      "expect_match": false,
+      "note": "Capacity mismatch (256G vs 128G) with high bigram similarity (~0.88)."
+    },
+    {
+      "id": "tb_adv_xm5_vs_xm4",
+      "synthetic": true,
+      "user_title": "索尼 WH-1000XM5 头戴式主动降噪蓝牙耳机",
+      "items": [
+        {"tao_id": "AAAABBBBCCCCDDDD-WRONGXM400001", "tao_title": "索尼 WH-1000XM4 头戴式主动降噪蓝牙耳机", "title": "索尼 WH-1000XM4 头戴式主动降噪蓝牙耳机", "shop_title": "某数码店", "quanhou_jiage": "1299", "size": "1899"}
+      ],
+      "expect_match": false,
+      "note": "Model generation mismatch (XM5 vs XM4) with high bigram similarity (~0.90)."
+    }
+  ],
+  "steam_html": [
+    {"file": "steam_stardew.html", "expected_cents": 1499, "expected_currency": "USD"},
+    {"file": "steam_elden_ring.html", "expected_cents": 0, "expected_currency": ""}
+  ]
+}

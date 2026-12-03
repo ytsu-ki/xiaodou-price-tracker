@@ -1,0 +1,77 @@
+[
+  {
+    "id": "sh01_tb_modern_tk",
+    "raw": "【淘宝】https://e.tb.cn/h.jITlOjA?tk=JsSx6RnNI3o CZ005 新品日本PILOT百乐限量BanG Dream It's MyGo按动中性学生书写0.5",
+    "expected_platform": "taobao",
+    "expected_token": "JsSx6RnNI3o",
+    "expected_title_contains": "PILOT百乐",
+    "expected_title_not_contains": ["CZ005", "淘宝"]
+  },
+  {
+    "id": "sh02_tb_promo_bracket",
+    "raw": "【淘宝】https://e.tb.cn/h.abc?tk=AbCdEf12345 CZ005 【百亿补贴】索尼 WH-1000XM5 降噪耳机",
+    "expected_platform": "taobao",
+    "expected_token": "AbCdEf12345",
+    "expected_title_contains": "WH-1000XM5",
+    "expected_title_not_equals": "百亿补贴"
+  },
+  {
+    "id": "sh03_tb_service_tag",
+    "raw": "【淘宝】7天无理由退货 https://e.tb.cn/h.abc?tk=AbCdEf12345 MF1643 索尼 WH-1000XM5 降噪耳机",
+    "expected_platform": "taobao",
+    "expected_token": "AbCdEf12345",
+    "expected_title_contains": "WH-1000XM5",
+    "expected_title_not_contains": ["7天无理由退货", "MF1643"]
+  },
+  {
+    "id": "sh04_tb_cz_inside_yen",
+    "raw": "37￥ CZ0001 abCdEfGhIjK￥ https://m.tb.cn/h.xxxx 索尼 WH-1000XM5 耳机",
+    "expected_platform": "taobao",
+    "expected_token_contains": "abCdEfGhIjK",
+    "expected_title_contains": "WH-1000XM5",
+    "expected_title_not_contains": ["CZ0001", "abCdEfGhIjK"]
+  },
+  {
+    "id": "sh05_url_in_parens",
+    "raw": "看这个链接 (https://item.taobao.com/item.htm?id=745612345678) 帮我查价",
+    "expected_platform": "taobao",
+    "expected_url": "https://item.taobao.com/item.htm?id=745612345678"
+  },
+  {
+    "id": "sh06_jd_yiyaojd",
+    "raw": "【京东】https://item.yiyaojd.com/100012043978.html 「汤臣倍健蛋白粉」",
+    "expected_platform": "jd",
+    "expected_url": "https://item.jd.com/100012043978.html",
+    "expected_title_contains": "汤臣倍健蛋白粉"
+  },
+  {
+    "id": "sh07_jd_wareid",
+    "raw": "https://item.m.jd.com/ware/view.action?wareId=100012043978",
+    "expected_platform": "jd",
+    "expected_url": "https://item.jd.com/100012043978.html"
+  },
+  {
+    "id": "sh08_jd_hk",
+    "raw": "https://npcitem.jd.hk/100012043978.html",
+    "expected_platform": "jd",
+    "expected_url": "https://item.jd.com/100012043978.html"
+  },
+  {
+    "id": "sh09_jd_returnurl",
+    "raw": "https://plogin.m.jd.com/login/login?returnurl=https%3A%2F%2Fitem.m.jd.com%2Fproduct%2F100012043978.html",
+    "expected_platform": "jd",
+    "expected_url": "https://item.jd.com/100012043978.html"
+  },
+  {
+    "id": "sh10_tmall_skuid_preserved_or_noted",
+    "raw": "https://detail.tmall.com/item.htm?id=745612345678&skuId=5555555555",
+    "expected_platform": "taobao",
+    "expected_url": "https://detail.tmall.com/item.htm?id=745612345678"
+  },
+  {
+    "id": "sh11_plain_query_keeps_model_digits",
+    "raw": "iPhone 16 Pro 256G",
+    "expected_platform": "web",
+    "expected_title_contains": "iPhone 16 Pro 256G"
+  }
+]

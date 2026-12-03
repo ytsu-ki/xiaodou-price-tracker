@@ -1,0 +1,401 @@
+import test from "node:test";
+import assert from "node:assert/strict";
+import fs from "node:fs";
+import { createGateway, isAllowedHost, extractItemKey, extractJdSkuId, parsePriceInfo, extractCaveats } from "../gateway/server.mjs";
+
+function mockResponse(body, { status = 200, url = "" } = {}) {
+  const text = typeof body === "string" ? body : JSON.stringify(body);
+  return {
+    ok: status >= 200 && status < 300,
+    status,
+    url,
+    async json() {
+      return JSON.parse(text);
+    },
+    async text() {
+      return text;
+    },
+  };
+}
+
+test("SSRF host allowlist blocks spoofed subdomains and query strings", () => {
+  assert.equal(isAllowedHost("https://u.jd.com/abc", ["3.cn", "u.jd.com", "jd.com"]), true);
+  assert.equal(isAllowedHost("https://item.jd.com/100012.html", ["3.cn", "u.jd.com", "jd.com"]), true);
+  assert.equal(isAllowedHost("https://evil.com/?q=jd.com", ["3.cn", "u.jd.com", "jd.com"]), false);
+  assert.equal(isAllowedHost("https://fakejd.com/100012.html", ["3.cn", "u.jd.com", "jd.com"]), false);
+  assert.equal(isAllowedHost("file:///etc/passwd", ["3.cn", "u.jd.com", "jd.com"]), false);
+});
+
+test("extractItemKey normalizes platform IDs across links", () => {
+  assert.equal(extractItemKey("jd", "https://item.jd.com/100012043978.html?utm=1"), "jd:100012043978");
+  assert.equal(extractItemKey("taobao", "https://detail.tmall.com/item.htm?id=745612345678&spm=a"), "taobao:745612345678");
+  assert.equal(extractItemKey("pdd", "https://mobile.yangkeduo.com/goods.html?goods_id=987654321"), "pdd:987654321");
+  assert.equal(extractItemKey("douyin", "https://haohuo.jinritemai.com/views/product/item2?id=3650123456789012"), "douyin:3650123456789012");
+});
+
+test("JD short link expansion shares normalized SKU cache and refuses non-SKU SSRF", async () => {
+  let ztkCalls = 0;
+  let redirectCalls = 0;
+  const mockFetch = async (url) => {
+    if (url.startsWith("https://u.jd.com/")) {
+      redirectCalls += 1;
+      return mockResponse("", { url: "https://item.jd.com/100012043978.html" });
+    }
+    if (url.includes("open_jing_union_open_goods_query.ashx")) {
+      ztkCalls += 1;
+      return mockResponse({
+        jd_union_open_goods_query_responce: {
+          queryResult: JSON.stringify({
+            data: [
+              {
+                skuId: "100012043978",
+                skuName: "索尼 WH-1000XM5 头戴式降噪耳机",
+                materialUrl: "item.jd.com/100012043978.html",
+                priceInfo: { price: 2499, lowestPrice: 2199 },
+                couponInfo: { couponList: [{ quota: 2000, discount: 200 }] },
+              },
+            ],
+          }),
+        },
+      });
+    }
+    throw new Error(`Unexpected outbound fetch: ${url}`);
+  };
+
+  const gw = createGateway({ ZTK_APPKEY: "test_key", RATE_LIMIT_PER_MIN: "0" }, mockFetch);
+
+  // 1. Short link resolves SKU and applies coupon (2499 - 200 = 2299 > 2199 so keeps 2199)
+  const r1 = await gw.handle({ url: "/v1/price?platform=jd&query=" + encodeURIComponent("https://u.jd.com/xyz") });
+  assert.equal(r1.status, 200);
+  const d1 = JSON.parse(r1.body).data;
+  assert.equal(d1.item_key, "jd:100012043978");
+  assert.equal(d1.actual_price, 2199);
+  assert.equal(d1.stock, "unknown");
+  assert.equal(d1.supports_stock, false);
+  assert.equal(ztkCalls, 1);
+  assert.equal(redirectCalls, 1);
+
+  // 2. Full URL with same SKU hits shared normalized cache without another Zhetaoke call
+  const r2 = await gw.handle({ url: "/v1/price?platform=jd&query=" + encodeURIComponent("https://item.jd.com/100012043978.html?track=foo") });
+  assert.equal(r2.status, 200);
+  assert.equal(JSON.parse(r2.body).data.cached, true);
+  assert.equal(ztkCalls, 1);
+
+  // 3. Spoofed host must NOT trigger outbound fetch and must return 422 exact:false
+  const r3 = await gw.handle({ url: "/v1/price?platform=jd&query=" + encodeURIComponent("https://evil.com/?q=jd.com") });
+  assert.equal(r3.status, 422);
+  assert.equal(JSON.parse(r3.body).exact, false);
+});
+
+test("Taobao Zhetaoke supports POST and returns honest stock & coupon caveat", async () => {
+  const mockFetch = async () =>
+    mockResponse({
+      content: [
+        {
+          tao_id: "7788990011",
+          tao_title: "优衣库 灰色连帽卫衣",
+          size: "199.00",
+          quanhou_jiage: "149.00",
+          coupon_info_money: "50",
+          shorturl: "https://s.click.taobao.com/demo",
+        },
+      ],
+    });
+  const gw = createGateway({ ZTK_APPKEY: "k", ZTK_SID: "123", ZTK_PID: "mm_1_2_3", RATE_LIMIT_PER_MIN: "0" }, mockFetch);
+  const r = await gw.handle({
+    method: "POST",
+    url: "/v1/price",
+    bodyText: JSON.stringify({ platform: "taobao", query: "￥AbCdEf1234￥" }),
+  });
+  assert.equal(r.status, 200);
+  const d = JSON.parse(r.body).data;
+  assert.equal(d.item_key, "taobao:7788990011");
+  assert.equal(d.actual_price, 149);
+  assert.equal(d.origin_price, 199);
+  assert.equal(d.stock, "unknown");
+  assert.equal(d.supports_stock, false);
+  assert.deepEqual(d.caveats, ["需领券"]);
+});
+
+test("Generic upstream never treats pagination 'size' field as price; unconfigured PDD returns 503", async () => {
+  const mockFetch = async () => mockResponse({ page: 1, size: 10, data: { title: "测试", price: 0 } });
+  const gw = createGateway({ UPSTREAM_URL_DOUYIN: "https://up.example.com?q={query}", RATE_LIMIT_PER_MIN: "0" }, mockFetch);
+
+  const rDy = await gw.handle({ url: "/v1/price?platform=douyin&query=test" });
+  assert.equal(rDy.status, 422);
+
+  const rPdd = await gw.handle({ url: "/v1/price?platform=pdd&query=https://mobile.yangkeduo.com/goods.html?goods_id=123456" });
+  assert.equal(rPdd.status, 503);
+  assert.equal(JSON.parse(rPdd.body).exact, false);
+});
+
+test("/v1/deals fetches SMZDM JSON and falls back to RSS XML when SMZDM fails", async () => {
+  let smzdmFail = false;
+  const mockFetch = async (url) => {
+    if (url.includes("api.smzdm.com")) {
+      if (smzdmFail) return mockResponse("error", { status: 503 });
+      return mockResponse({
+        data: {
+          rows: [
+            {
+              article_title: "索尼 WH-1000XM5 降噪耳机",
+              article_price: "1899元",
+              article_mall: "京东",
+              article_url: "https://www.smzdm.com/p/123/",
+              article_worthy: 42,
+              article_unworthy: 1,
+              article_comment: 15,
+            },
+          ],
+        },
+      });
+    }
+    return mockResponse(
+      `<rss><channel><item><title>备源 RSS 索尼 WH-1000XM5 1920元</title><link>https://example.com/deal</link></item></channel></rss>`
+    );
+  };
+
+  const gw = createGateway({ RATE_LIMIT_PER_MIN: "0" }, mockFetch);
+  const r1 = await gw.handle({ url: "/v1/deals?keyword=WH-1000XM5" });
+  assert.equal(r1.status, 200);
+  const b1 = JSON.parse(r1.body);
+  assert.equal(b1.count, 1);
+  assert.equal(b1.data[0].mall, "京东");
+  assert.equal(b1.data[0].worthy, 42);
+  assert.equal(b1.data[0].price, 1899);
+
+  // RSS fallback on new keyword when SMZDM is down
+  smzdmFail = true;
+  const r2 = await gw.handle({ url: "/v1/deals?keyword=XM5-fallback" });
+  assert.equal(r2.status, 200);
+  const b2 = JSON.parse(r2.body);
+  assert.equal(b2.data[0].source, "rss");
+  assert.equal(b2.data[0].price, 1920);
+});
+
+test("Taobao modern share link (numeric ID rejected) resolves encrypted open_iid via title search and caches by stable suffix", async () => {
+  let idCalls = 0;
+  let searchCalls = 0;
+  const mockFetch = async (url) => {
+    if (url.includes("open_gaoyongzhuanlian_tkl.ashx")) {
+      return mockResponse({ status: 301, content: "很抱歉！商品ID解析错误！！！" });
+    }
+    if (url.includes("api_all.ashx")) {
+      searchCalls += 1;
+      return mockResponse({
+        status: 200,
+        content: [
+          {
+            tao_id: "XqeN65A0fGtXaQn22pdSQafAUg-B7v2W4FZWwre9J5UDG",
+            tao_title: "新品日本PILOT百乐限量BanG Dream It&apos;s MyGo按动中性学生书写0.5",
+            quanhou_jiage: "4.9",
+            size: "4.9",
+          },
+        ],
+      });
+    }
+    if (url.includes("open_gaoyongzhuanlian.ashx")) {
+      idCalls += 1;
+      return mockResponse({
+        status: 200,
+        content: [
+          {
+            tao_id: "eQpA98APIDtdJwZkpqrFq5iGU0-B7v2W4FZWwre9J5UDG",
+            tao_title: "新品日本PILOT百乐限量BanG Dream It&apos;s MyGo按动中性学生书写0.5",
+            shop_title: "渝北888",
+            size: "4.9",
+            quanhou_jiage: "4.9",
+            shorturl: "https://s.tb.cn/h.demo",
+          },
+        ],
+      });
+    }
+    throw new Error(`Unexpected URL: ${url}`);
+  };
+
+  const gw = createGateway({ ZTK_APPKEY: "k", ZTK_SID: "123", ZTK_PID: "mm_1_2_3", RATE_LIMIT_PER_MIN: "0" }, mockFetch);
+  const title = "新品日本PILOT百乐限量BanG Dream It's MyGo按动中性学生书写0.5";
+  const r1 = await gw.handle({
+    url: `/v1/price?platform=taobao&query=${encodeURIComponent("https://item.taobao.com/item.htm?id=949534192023")}&title=${encodeURIComponent(title)}`,
+  });
+  assert.equal(r1.status, 200);
+  const d1 = JSON.parse(r1.body).data;
+  assert.equal(d1.actual_price, 4.9);
+  assert.equal(d1.title, title);
+  assert.equal(d1.shop, "渝北888");
+  assert.equal(d1.track_mode, "title_matched");
+  assert.ok(d1.warnings.length > 0);
+  assert.equal(d1.item_key, "taobao:B7v2W4FZWwre9J5UDG");
+  assert.equal(d1.resolved_query, "eQpA98APIDtdJwZkpqrFq5iGU0-B7v2W4FZWwre9J5UDG");
+  assert.equal(searchCalls, 1);
+  assert.equal(idCalls, 1);
+
+  // Subsequent lookup using a different dynamic prefix with the SAME stable suffix hits cache!
+  const r2 = await gw.handle({
+    url: `/v1/price?platform=taobao&query=${encodeURIComponent("OtherPrefix123456-B7v2W4FZWwre9J5UDG")}`,
+  });
+  assert.equal(r2.status, 200);
+  assert.equal(JSON.parse(r2.body).data.cached, true);
+  assert.equal(idCalls, 1);
+});
+
+test("Auth token and dual IP/Client rate limits enforce 401 and 429; spoofed X-Real-IP blocked by default", async () => {
+  const gw = createGateway(
+    { GATEWAY_TOKEN: "secret123", RATE_LIMIT_PER_MIN: "2", CLIENT_RATE_LIMIT_PER_MIN: "10" },
+    async () => mockResponse({ data: { rows: [{ article_title: "测试 99元", article_price: "99元" }] } })
+  );
+
+  const unauth = await gw.handle({ url: "/v1/deals?keyword=a" });
+  assert.equal(unauth.status, 401);
+
+  // Default TRUST_PROXY=false: changing X-Real-IP from same remoteIp MUST NOT bypass IP rate limit
+  assert.equal((await gw.handle({ url: "/v1/deals?keyword=a", remoteIp: "1.2.3.4", headers: { Authorization: "Bearer secret123", "X-Real-IP": "9.9.9.1" } })).status, 200);
+  assert.equal((await gw.handle({ url: "/v1/deals?keyword=a", remoteIp: "1.2.3.4", headers: { Authorization: "Bearer secret123", "X-Real-IP": "9.9.9.2" } })).status, 200);
+  const limitedIp = await gw.handle({ url: "/v1/deals?keyword=a", remoteIp: "1.2.3.4", headers: { Authorization: "Bearer secret123", "X-Real-IP": "9.9.9.3" } });
+  assert.equal(limitedIp.status, 429);
+});
+
+test("Shared price/caveat/SMZDM fixtures pass 100% with Parse-Don't-Validate ingestion", async () => {
+  const shared = JSON.parse(fs.readFileSync(new URL("./fixtures/shared_price_caveats.json", import.meta.url), "utf8"));
+  for (const c of shared.price_cases) {
+    const info = parsePriceInfo(c.text);
+    assert.equal(Math.round(info.price * 100), c.expected_cents, `price mismatch on ${c.id}: ${c.text}`);
+    if (c.expected_currency) assert.equal(info.currency, c.expected_currency);
+  }
+  for (const c of shared.caveat_cases) {
+    const got = extractCaveats(c.text);
+    for (const req of c.expected_include || []) assert.ok(got.includes(req), `missing caveat ${req} on ${c.id}`);
+    for (const exc of c.expected_exclude || []) assert.ok(!got.includes(exc), `unexpected caveat ${exc} on ${c.id}`);
+  }
+  for (const s of shared.smzdm_ingestion_cases) {
+    const gw = createGateway({ RATE_LIMIT_PER_MIN: "0" }, async () =>
+      mockResponse({ error_code: "0", data: { rows: [s.row] } })
+    );
+    const res = JSON.parse((await gw.handle({ url: "/v1/deals?keyword=test" })).body);
+    assert.equal(res.data.length > 0, s.expected_accepted, `ingestion mismatch on ${s.id}`);
+    if (s.expected_accepted) {
+      assert.equal(Math.round(res.data[0].price * 100), s.expected_cents);
+      assert.equal(res.data[0].published_at, s.expected_published_at);
+    }
+  }
+});
+
+test("Taobao title search rejects cross-model (256G vs 128G, XM5 vs XM4, TiPlus7100 vs 7100s, upgrade hijack) and refurbished/box noise", async () => {
+  const gw = createGateway({ ZTK_APPKEY: "k", ZTK_SID: "1", ZTK_PID: "mm_1_2_3", RATE_LIMIT_PER_MIN: "0" }, async (url) => {
+    if (url.includes("api_all.ashx")) {
+      const q = new URL(url).searchParams.get("q") || "";
+      if (q.includes("TiPlus7100")) {
+        return mockResponse({
+          content: [
+            { tao_id: "AAAABBBBCCCCDDDD-WRONG7100S001", tao_title: "致态 TiPlus7100s 2TB NVMe M.2固态硬盘", quanhou_jiage: "1959" },
+          ],
+        });
+      }
+      if (q.includes("Master")) {
+        return mockResponse({
+          content: [
+            { tao_id: "AAAABBBBCCCCDDDD-WRONGM4000001", tao_title: "罗技 MX Master4 无线蓝牙鼠标 Master3s升级版", quanhou_jiage: "593" },
+            { tao_id: "AAAABBBBCCCCDDDD-OPENBOX000001", tao_title: "罗技 MX Master 3s 无线蓝牙鼠标外设拆包", quanhou_jiage: "259" },
+          ],
+        });
+      }
+      return mockResponse({
+        content: [
+          { tao_id: "AAAABBBBCCCCDDDD-WRONG128G0001", tao_title: "苹果 iPhone 16 Pro 128G 白色钛金属 国行正品", quanhou_jiage: "6999" },
+          { tao_id: "AAAABBBBCCCCDDDD-WRONGMAX00001", tao_title: "【资源机】苹果 iPhone 16 Pro Max 256G 白色钛金属", quanhou_jiage: "6199" },
+        ],
+      });
+    }
+    return mockResponse({ status: 301 });
+  });
+  const r = await gw.handle({
+    url: `/v1/price?platform=taobao&query=${encodeURIComponent("https://item.taobao.com/item.htm?id=999999999")}&title=${encodeURIComponent("苹果 iPhone 16 Pro 256G 白色钛金属 国行正品")}`,
+  });
+  assert.equal(r.status, 422);
+
+  const rSsd = await gw.handle({
+    url: `/v1/price?platform=taobao&query=${encodeURIComponent("https://item.taobao.com/item.htm?id=999999998")}&title=${encodeURIComponent("致态 TiPlus7100 2TB 固态硬盘")}`,
+  });
+  assert.equal(rSsd.status, 422);
+
+  const rMouse = await gw.handle({
+    url: `/v1/price?platform=taobao&query=${encodeURIComponent("https://item.taobao.com/item.htm?id=999999997")}&title=${encodeURIComponent("罗技 MX Master3s 无线鼠标")}`,
+  });
+  assert.equal(rMouse.status, 422);
+});
+
+test("JD handles unionId readiness error, ignores expired coupons, supports JS/wareId/yiyaojd, and blocks SSRF open redirect", async () => {
+  // 1. SKU extraction variants
+  assert.equal(extractJdSkuId("https://item.m.jd.com/ware/view.action?wareId=100012043978"), "100012043978");
+  assert.equal(extractJdSkuId("https://item.yiyaojd.com/100012043978.html"), "100012043978");
+  assert.equal(extractJdSkuId("https://npcitem.jd.hk/100012043978.html"), "100012043978");
+  assert.equal(extractJdSkuId("https://plogin.m.jd.com/login/login?returnurl=https%3A%2F%2Fitem.m.jd.com%2Fproduct%2F100012043978.html"), "100012043978");
+
+  // 2. Open-redirect SSRF check: u.jd.com -> 302 Location: http://127.0.0.1/secret MUST NOT fetch 127.0.0.1
+  let internalHit = false;
+  const gwSsrf = createGateway({ ZTK_APPKEY: "k", RATE_LIMIT_PER_MIN: "0" }, async (url) => {
+    if (url.includes("127.0.0.1")) {
+      internalHit = true;
+      return mockResponse("secret");
+    }
+    return {
+      ok: false,
+      status: 302,
+      headers: { get: (k) => (k.toLowerCase() === "location" ? "http://127.0.0.1:9999/secret" : "") },
+      body: { async cancel() {} },
+      async text() { return ""; },
+    };
+  });
+  const rSsrf = await gwSsrf.handle({ url: "/v1/price?platform=jd&query=" + encodeURIComponent("https://u.jd.com/evil") });
+  assert.equal(rSsrf.status, 422);
+  assert.equal(internalHit, false);
+
+  // 3. unionId error surfaced honestly as 503 + reflected in /v1/health readiness
+  const gwNoUnion = createGateway({ ZTK_APPKEY: "k", RATE_LIMIT_PER_MIN: "0" }, async () =>
+    mockResponse({ status: 301, content: "很抱歉！unionId不能为空！" })
+  );
+  const rErr = await gwNoUnion.handle({ url: "/v1/price?platform=jd&query=100012043978" });
+  assert.equal(rErr.status, 503);
+  assert.match(JSON.parse(rErr.body).error, /unionId/);
+  const h = JSON.parse((await gwNoUnion.handle({ url: "/v1/health" })).body);
+  assert.equal(h.readiness.jd.ok, false);
+  assert.match(h.readiness.jd.error, /unionId/);
+
+  // 4. Expired coupon NOT subtracted; unionId forwarded in query string
+  let seenUnionId = "";
+  const gwCoupon = createGateway({ ZTK_APPKEY: "k", ZTK_JD_UNION_ID: "20012345", RATE_LIMIT_PER_MIN: "0" }, async (url) => {
+    seenUnionId = new URL(url).searchParams.get("unionId") || "";
+    return mockResponse({
+      jd_union_open_goods_query_responce: {
+        queryResult: JSON.stringify({
+          data: [{
+            skuId: "100012043978",
+            skuName: "测试手机",
+            priceInfo: { price: 3000, lowestPrice: 2999 },
+            couponInfo: { couponList: [{ quota: 2000, discount: 500, useEndTime: 1600000000000 }] },
+          }],
+        }),
+      },
+    });
+  });
+  const rJd = JSON.parse((await gwCoupon.handle({ url: "/v1/price?platform=jd&query=100012043978" })).body);
+  assert.equal(seenUnionId, "20012345");
+  assert.equal(rJd.data.actual_price, 2999);
+});
+
+test("Circuit breaker skips dead RSS fallback mirror on subsequent requests", async () => {
+  let rssHits = 0;
+  const gw = createGateway({ RATE_LIMIT_PER_MIN: "0", CB_COOLDOWN_MS: "60000" }, async (url) => {
+    if (url.includes("api.smzdm.com")) return mockResponse("down", { status: 503 });
+    rssHits += 1;
+    return mockResponse("forbidden", { status: 403 });
+  });
+  const r1 = await gw.handle({ url: "/v1/deals?keyword=cb_test_1" });
+  assert.equal(r1.status, 502);
+  assert.equal(rssHits, 1);
+
+  const r2 = await gw.handle({ url: "/v1/deals?keyword=cb_test_2" });
+  assert.equal(r2.status, 502);
+  // Breaker is open -> dead RSS mirror is skipped immediately (0 additional outbound calls)
+  assert.equal(rssHits, 1);
+});

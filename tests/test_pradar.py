@@ -1,0 +1,568 @@
+import argparse
+import gzip
+import http.server
+import importlib.machinery
+import importlib.util
+import json
+import os
+import random
+import sqlite3
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+import unittest
+from pathlib import Path
+
+ROOT_DIR = Path(__file__).resolve().parent.parent
+PRADAR_PATH = ROOT_DIR / "bin" / "pradar"
+
+
+def load_pradar_module(home_dir: Path):
+    os.environ["PRADAR_HOME"] = str(home_dir)
+    loader = importlib.machinery.SourceFileLoader("pradar_mod", str(PRADAR_PATH))
+    spec = importlib.util.spec_from_loader("pradar_mod", loader)
+    mod = importlib.util.module_from_spec(spec)
+    loader.exec_module(mod)
+    return mod
+
+
+class MockGatewayState:
+    def __init__(self):
+        self.tb_price = 299.0
+        self.deal_price = 269.0
+        self.pdd_status = 503
+        self.deals_override = None
+
+
+def start_mock_server(state: MockGatewayState):
+    class Handler(http.server.BaseHTTPRequestHandler):
+        def log_message(self, format, *args):
+            return
+
+        def do_GET(self):
+            if self.path.startswith("/v1/health"):
+                self._send_json(200, {"ok": True, "version": "1.0", "providers": {"taobao": True, "jd": True, "pdd": False, "douyin": False}})
+                return
+            if self.path.startswith("/v1/price"):
+                if "platform=pdd" in self.path:
+                    self._send_json(state.pdd_status, {"code": state.pdd_status, "exact": False, "error": "platform_upstream_unconfigured:pdd"})
+                    return
+                self._send_json(
+                    200,
+                    {
+                        "code": 0,
+                        "data": {
+                            "item_key": "taobao:99887766",
+                            "resolved_query": "eQpA98APIDtdJwZkpqrFq5iGU0-99887766AABB",
+                            "platform": "taobao",
+                            "track_mode": "title_matched",
+                            "actual_price": state.tb_price,
+                            "origin_price": 329.0,
+                            "currency": "CNY",
+                            "stock": "unknown",
+                            "supports_stock": False,
+                            "title": "索尼 WH-1000XM5 降噪耳机",
+                            "shop": "索尼影音旗舰店",
+                            "link": "https://item.taobao.com/item.htm?id=99887766",
+                            "caveats": ["需领券"],
+                            "warnings": ["淘宝数字链接已通过标题与规格核验匹配到【索尼影音旗舰店】"],
+                        },
+                    },
+                )
+                return
+            if self.path.startswith("/v1/deals"):
+                deals = state.deals_override if state.deals_override is not None else [
+                    {
+                        "title": f"索尼 WH-1000XM5 头戴式降噪耳机 {state.deal_price}元",
+                        "price": state.deal_price,
+                        "mall": "京东",
+                        "link": "https://www.smzdm.com/p/999/",
+                        "worthy": 30,
+                        "unworthy": 1,
+                        "comments": 12,
+                    }
+                ]
+                self._send_json(200, {"code": 0, "count": len(deals), "data": deals})
+                return
+            self._send_json(404, {"error": "not found"})
+
+        def _send_json(self, code, obj):
+            raw = json.dumps(obj, ensure_ascii=False).encode("utf-8")
+            self.send_response(code)
+            self.send_header("Content-Type", "application/json; charset=utf-8")
+            self.send_header("Content-Length", str(len(raw)))
+            self.end_headers()
+            self.wfile.write(raw)
+
+    server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+    port = server.server_address[1]
+    t = threading.Thread(target=server.serve_forever, daemon=True)
+    t.start()
+    return server, f"http://127.0.0.1:{port}"
+
+
+class PradarUnitTests(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.home = Path(self.tmp.name)
+        self.mod = load_pradar_module(self.home)
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def test_evaluate_rule_blocks_price_rebound_false_alerts(self):
+        # <=250: 300 -> 240 triggers
+        hit, _ = self.mod.evaluate_rule("<=250", 24000, 30000, 30000, None, "unknown", "unknown", "")
+        self.assertTrue(hit)
+        # <=250: 240 -> 245 is a price increase while already below target -> MUST NOT trigger
+        hit, _ = self.mod.evaluate_rule("<=250", 24500, 24000, 30000, None, "unknown", "unknown", "")
+        self.assertFalse(hit)
+        # <=250: 245 -> 220 drops further -> triggers
+        hit, _ = self.mod.evaluate_rule("<=250", 22000, 24500, 30000, None, "unknown", "unknown", "")
+        self.assertTrue(hit)
+
+        # drop>=10% against baseline 300: 200 -> 220 rebound -> MUST NOT trigger
+        hit, _ = self.mod.evaluate_rule("drop>=10%", 22000, 20000, 30000, None, "unknown", "unknown", "")
+        self.assertFalse(hit)
+
+        # new_low cold start with ref_low_cents=20000
+        hit_no, _ = self.mod.evaluate_rule("new_low", 20500, 22000, 22000, None, "unknown", "unknown", "", ref_low_cents=20000)
+        self.assertFalse(hit_no)
+        hit_yes, _ = self.mod.evaluate_rule("new_low", 19500, 20500, 22000, None, "unknown", "unknown", "", ref_low_cents=20000)
+        self.assertTrue(hit_yes)
+
+    def test_format_alert_never_produces_double_minus(self):
+        ch = {"platform": "taobao", "last_price_cents": 20000}
+        up_msg = self.mod._format_price_alert(ch, 22000, "达到目标价 >=210", None, "（单件直购）", "", "unknown")
+        self.assertNotIn("--", up_msg)
+        self.assertIn("涨", up_msg)
+        down_msg = self.mod._format_price_alert(ch, 18000, "达到目标价 <=190", None, "（需领券）", "", "unknown")
+        self.assertIn("降 ¥20", down_msg)
+        self.assertIn("-10.0%", down_msg)
+
+    def test_chinese_adjacent_spec_and_deal_filtering(self):
+        specs = self.mod._extract_spec_tokens("华为Mate60Pro 256G")
+        self.assertIn("pro", specs)
+        self.assertIn("256g", specs)
+        self.assertTrue(self.mod._matches_specs("华为Mate60Pro 256GB 雅川青", specs))
+        self.assertFalse(self.mod._matches_specs("华为Mate60 256GB 标准版", specs))
+
+        deals = [
+            {"title": "华为Mate60Pro 256GB 保护壳 19元", "cents": 1900, "worthy": 20, "unworthy": 0, "link": "https://a"},
+            {"title": "华为Mate60Pro 256GB 拍2件 4200元", "cents": 420000, "worthy": 10, "unworthy": 0, "link": "https://b"},
+            {"title": "华为Mate60Pro 256GB 坑单 3999元", "cents": 399900, "worthy": 1, "unworthy": 12, "link": "https://c"},
+            {"title": "华为Mate60Pro 256GB 国行 4599元", "cents": 459900, "worthy": 25, "unworthy": 2, "link": "https://d"},
+        ]
+        best = self.mod._select_best_deal(deals, "华为Mate60Pro 256G", ["华为", "Mate60Pro"], [], "256G", single_only=True)
+        self.assertIsNotNone(best)
+        self.assertEqual(best["cents"], 459900)
+
+    def test_ood_edge_cases_suffix_boundary_generic_category_consumables_and_upgrade_hijack(self):
+        # 1. Single-letter suffix boundary: TiPlus7100 must NOT match TiPlus7100s; iPhone 16 must NOT match 16e
+        ssd_deals = [
+            {"title": "致态 TiPlus7100s 2TB 固态硬盘 1959元", "cents": 195900, "worthy": 5, "unworthy": 0, "link": "https://a"},
+        ]
+        self.assertIsNone(self.mod._select_best_deal(ssd_deals, "致态 TiPlus7100 2TB", ["致态", "7100"], [], "2TB", False))
+        self.assertIsNone(self.mod._select_best_deal(ssd_deals, "致态 TiPlus7100 2TB", ["致态", "TiPlus7100"], [], "2TB", False))
+        iphone_deals = [
+            {"title": "苹果 iPhone 16e 128GB 黑色 3999元", "cents": 399900, "worthy": 5, "unworthy": 0, "link": "https://a"},
+            {"title": "苹果 iPhone16Pro 256GB 白色 6999元", "cents": 699900, "worthy": 5, "unworthy": 0, "link": "https://b"},
+        ]
+        self.assertIsNone(self.mod._select_best_deal(iphone_deals, "iPhone 16 128G", ["iPhone", "16"], [], "128G", False))
+        # Concatenated multi-letter variant iPhone16Pro must STILL match iPhone 16 Pro
+        hit_pro = self.mod._select_best_deal(iphone_deals, "iPhone 16 Pro 256G", ["iPhone", "16", "Pro"], [], "256G", False)
+        self.assertIsNotNone(hit_pro)
+        self.assertEqual(hit_pro["cents"], 699900)
+
+        # 2. Pure generic Chinese brand+category allows PRO/mini models, while rejecting standalone consumables
+        vac_deals = [
+            {"title": "科沃斯 原装集尘袋 6只装 39元", "cents": 3900, "worthy": 5, "unworthy": 0, "link": "https://a"},
+            {"title": "科沃斯 原装边刷滚刷拖布套装 49元", "cents": 4900, "worthy": 5, "unworthy": 0, "link": "https://b"},
+            {"title": "科沃斯 T50 PRO 扫地机器人 自动洗拖布 2114元", "cents": 211400, "worthy": 5, "unworthy": 0, "link": "https://c"},
+            {"title": "科沃斯 X12 扫地机器人 2459元", "cents": 245900, "worthy": 5, "unworthy": 0, "link": "https://d"},
+        ]
+        best_vac = self.mod._select_best_deal(vac_deals, "科沃斯扫地机器人", [], [], "", False)
+        self.assertIsNotNone(best_vac)
+        self.assertEqual(best_vac["cents"], 211400)
+
+        # 3. Context-sensitive rice cooker inner pot: reject standalone 内胆, keep 有钛内胆 电饭煲
+        cooker_deals = [
+            {"title": "苏泊尔 原装球釜内胆 4L 89元", "cents": 8900, "worthy": 5, "unworthy": 0, "link": "https://a"},
+            {"title": "苏泊尔 F40 有钛内胆 4L 电饭煲 161元", "cents": 16100, "worthy": 5, "unworthy": 0, "link": "https://b"},
+        ]
+        best_cooker = self.mod._select_best_deal(cooker_deals, "苏泊尔电饭煲 4L", [], [], "4L", False)
+        self.assertIsNotNone(best_cooker)
+        self.assertEqual(best_cooker["cents"], 16100)
+
+        # 4. Upgrade-hijack & open-box blocking: reject Master3s升级版 and 外设拆包, keep 全新未拆封
+        mouse_deals = [
+            {"title": "罗技 大师系列MX Master4高性能无线鼠标Master3s升级版 593元", "cents": 59300, "worthy": 5, "unworthy": 0, "link": "https://a"},
+            {"title": "罗技 MX Master 3S 无线蓝牙鼠标外设拆包 259元", "cents": 25900, "worthy": 5, "unworthy": 0, "link": "https://b"},
+        ]
+        self.assertIsNone(self.mod._select_best_deal(mouse_deals, "罗技 MX Master 3S 鼠标", ["罗技", "Master", "3S"], [], "", False))
+        sealed_deals = [
+            {"title": "罗技 MX Master 3S 无线蓝牙鼠标 全新未拆封 459元", "cents": 45900, "worthy": 5, "unworthy": 0, "link": "https://c"},
+        ]
+        sealed_hit = self.mod._select_best_deal(sealed_deals, "罗技 MX Master 3S 鼠标", ["罗技", "Master", "3S"], [], "", False)
+        self.assertIsNotNone(sealed_hit)
+        self.assertEqual(sealed_hit["cents"], 45900)
+
+    def test_v2_schema_migration_allows_rewatching_bought_product(self):
+        db_path = self.home / "data" / "radar.db"
+        db_path.parent.mkdir(parents=True, exist_ok=True)
+        legacy = sqlite3.connect(db_path)
+        legacy.executescript(
+            """
+            CREATE TABLE products (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                name TEXT NOT NULL UNIQUE,
+                brand TEXT DEFAULT '',
+                sku_code TEXT DEFAULT '',
+                rule TEXT DEFAULT 'drop>=5%',
+                interval_min INTEGER DEFAULT 60,
+                cooldown_min INTEGER DEFAULT 180,
+                cooldown_until INTEGER DEFAULT 0,
+                expires_at INTEGER NOT NULL,
+                status TEXT DEFAULT 'active',
+                created_at INTEGER NOT NULL
+            );
+            CREATE TABLE channels (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                product_id INTEGER NOT NULL,
+                platform TEXT NOT NULL,
+                adapter TEXT NOT NULL,
+                target TEXT NOT NULL,
+                extractor TEXT DEFAULT '',
+                etag TEXT DEFAULT '',
+                last_modified TEXT DEFAULT '',
+                baseline_cents INTEGER DEFAULT 0,
+                last_price_cents INTEGER DEFAULT 0,
+                last_stock TEXT DEFAULT '有货',
+                last_text TEXT DEFAULT '',
+                fail_count INTEGER DEFAULT 0,
+                next_run_at INTEGER DEFAULT 0,
+                enabled INTEGER DEFAULT 1
+            );
+            CREATE TABLE price_history (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                channel_id INTEGER NOT NULL,
+                price_cents INTEGER NOT NULL,
+                stock_status TEXT DEFAULT '有货',
+                fetched_at INTEGER NOT NULL
+            );
+            CREATE TABLE events (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                product_id INTEGER NOT NULL,
+                channel_id INTEGER DEFAULT 0,
+                event_type TEXT NOT NULL,
+                summary TEXT NOT NULL,
+                url TEXT DEFAULT '',
+                created_at INTEGER NOT NULL,
+                dispatched INTEGER DEFAULT 0
+            );
+            INSERT INTO products (name, rule, expires_at, status, created_at)
+            VALUES ('索尼XM5', '<=2000', 1900000000, 'bought', 1700000000);
+            """
+        )
+        legacy.commit()
+        legacy.close()
+
+        conn = self.mod.get_db()
+        # Inserting active product with same name as 'bought' product must succeed
+        conn.execute(
+            "INSERT INTO products (name, rule, expires_at, status, created_at) VALUES ('索尼XM5', '<=1900', 1900000000, 'active', 1700000100)"
+        )
+        conn.commit()
+        # Inserting a SECOND active product with same name must still fail
+        with self.assertRaises(sqlite3.IntegrityError):
+            conn.execute(
+                "INSERT INTO products (name, rule, expires_at, status, created_at) VALUES ('索尼XM5', '<=1800', 1900000000, 'active', 1700000200)"
+            )
+        conn.close()
+
+    def test_modern_taobao_share_text_extracts_title_and_tk(self):
+        raw = "【淘宝】https://e.tb.cn/h.jITlOjA?tk=JsSx6RnNI3o CZ005 新品日本PILOT百乐限量BanG Dream It's MyGo按动中性学生书写0.5"
+        info = self.mod.parse_share_text(raw, resolve_short=False)
+        self.assertEqual(info["platform"], "taobao")
+        self.assertEqual(info["token"], "JsSx6RnNI3o")
+        self.assertEqual(info["title"], "新品日本PILOT百乐限量BanG Dream It's MyGo按动中性学生书写0.5")
+
+    def test_cross_platform_sqlite_lease_lock(self):
+        conn = self.mod.get_db()
+        t1 = self.mod.acquire_tick_lock(conn, lease_sec=60)
+        self.assertTrue(bool(t1))
+        t2 = self.mod.acquire_tick_lock(conn, lease_sec=60)
+        self.assertEqual(t2, "")
+        self.mod.release_tick_lock(conn, t1)
+        t3 = self.mod.acquire_tick_lock(conn, lease_sec=60)
+        self.assertTrue(bool(t3))
+        self.mod.release_tick_lock(conn, t3)
+        conn.close()
+
+
+class PradarEndToEndTests(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.home = Path(self.tmp.name)
+        self.state = MockGatewayState()
+        self.server, self.base_url = start_mock_server(self.state)
+        self.env = os.environ.copy()
+        self.env["PRADAR_HOME"] = str(self.home)
+        self.env["PRADAR_GATEWAY_BASE"] = self.base_url
+
+    def tearDown(self):
+        self.server.shutdown()
+        self.server.server_close()
+        self.tmp.cleanup()
+
+    def run_cli(self, *args):
+        return subprocess.run(
+            [sys.executable, str(PRADAR_PATH), *args],
+            env=self.env,
+            capture_output=True,
+            text=True,
+        )
+
+    def test_check_is_read_only_and_pdd_auto_degrades_honestly(self):
+        r = self.run_cli("check", "https://item.taobao.com/item.htm?id=99887766", "--json")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        data = json.loads(r.stdout)
+        self.assertTrue(data["ok"])
+        self.assertEqual(len(data["results"]), 2)
+
+        # check must NOT persist any product
+        ls = self.run_cli("list", "--json")
+        self.assertEqual(json.loads(ls.stdout), [])
+
+        # PDD link returns 503 from gateway -> auto-degrades to keyword_deal with warning
+        r_pdd = self.run_cli(
+            "quick",
+            "【索尼 WH-1000XM5】 https://mobile.yangkeduo.com/goods.html?goods_id=12345",
+            "250",
+            "--must", "索尼,WH-1000XM5",
+            "--json",
+        )
+        self.assertEqual(r_pdd.returncode, 0, r_pdd.stderr)
+        out = json.loads(r_pdd.stdout)
+        self.assertEqual(out["channels"][0]["track_mode"], "keyword_deal")
+        self.assertTrue(any("拼多多" in w for w in out["warnings"]))
+
+    def test_same_tick_cooldown_dedupes_dual_track_and_re_watch_after_bought(self):
+        # Create dual-track Taobao + 全网好价 product (tb=299, deal=269)
+        r = self.run_cli("quick", "https://item.taobao.com/item.htm?id=99887766", "250", "--must", "索尼,WH-1000XM5", "--json")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        created = json.loads(r.stdout)
+        self.assertEqual(len(created["channels"]), 2)
+
+        # Both channels drop below 250 simultaneously
+        self.state.tb_price = 230.0
+        self.state.deal_price = 220.0
+        t1 = self.run_cli("tick", "--drain", "--json")
+        self.assertEqual(t1.returncode, 0, t1.stderr)
+        events = json.loads(t1.stdout)
+        # Same-tick cooldown prevents sending 2 alerts for the same product
+        self.assertEqual(len(events), 1)
+        self.assertIn("降", events[0]["summary"])
+
+        # Subsequent tick with price rebound (230 -> 240, still <=250) produces no alert
+        self.state.tb_price = 240.0
+        t2 = self.run_cli("tick", "--drain", "--json")
+        self.assertEqual(json.loads(t2.stdout), [])
+
+        # Close as bought, then re-watch the exact same product name -> succeeds
+        cl = self.run_cli("close", created["name"], "--reason", "bought")
+        self.assertEqual(cl.returncode, 0, cl.stderr)
+        r2 = self.run_cli("quick", "https://item.taobao.com/item.htm?id=99887766", "210", "--name", created["name"], "--json")
+        self.assertEqual(r2.returncode, 0, r2.stderr)
+
+        # Doctor health check passes against mock gateway
+        doc = self.run_cli("doctor", "--json")
+        self.assertEqual(doc.returncode, 0, doc.stderr)
+        doc_data = json.loads(doc.stdout)
+        self.assertTrue(doc_data["gateway"]["ok"])
+        self.assertEqual(doc_data["active_products"], 1)
+
+    def test_check_has_zero_disk_side_effects_and_provenance_keeps_original_url(self):
+        # 1. check on fresh PRADAR_HOME must create ZERO files on disk
+        r = self.run_cli("check", "https://item.taobao.com/item.htm?id=99887766", "--json")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(list(self.home.iterdir()), [], "check must not create data/ or radar.db")
+
+        # 2. Provenance: quick stores encrypted ID in resolved_query, NEVER overwrites original clickable target URL!
+        q = self.run_cli("quick", "https://item.taobao.com/item.htm?id=99887766", "250", "--no-dual", "--json")
+        self.assertEqual(q.returncode, 0, q.stderr)
+        q_out = json.loads(q.stdout)
+        self.assertEqual(q_out["channels"][0]["track_mode"], "title_matched")
+        self.assertTrue(any("索尼影音旗舰店" in w for w in q_out["warnings"]))
+        cmp_r = self.run_cli("compare", str(q_out["product_id"]), "--json")
+        self.assertEqual(cmp_r.returncode, 0, cmp_r.stderr)
+        cmp_out = json.loads(cmp_r.stdout)
+        self.assertEqual(cmp_out["channels"][0]["url"], "https://item.taobao.com/item.htm?id=99887766")
+
+        # 3. stage minimal JSON (no channels array) + watch --candidate succeeds
+        st = self.run_cli("stage", '[{"name": "索尼 WH-1000XM5", "must_keywords": ["索尼", "WH-1000XM5"]}]', "--json")
+        self.assertEqual(st.returncode, 0, st.stderr)
+        w = self.run_cli("watch", "--candidate", "1", "--rule", "250", "--dry-run", "--json")
+        self.assertEqual(w.returncode, 0, w.stderr)
+        w_data = json.loads(w.stdout)
+        self.assertTrue(w_data["dry_run"])
+        self.assertEqual(len(w_data["channels"]), 1)
+
+    def test_state_machine_invariants_and_streaming_gzip_and_auth_isolation(self):
+        mod = load_pradar_module(self.home)
+        conn = mod.get_db()
+        now = int(time.time())
+
+        # A. Cooldown + new_low must NEVER swallow the alert after cooldown expires
+        conn.execute(
+            "INSERT INTO products (name, rule, interval_min, cooldown_min, cooldown_until, expires_at, status, created_at) "
+            "VALUES ('新低状态机测试', 'new_low', 60, 180, ?, ?, 'active', ?)",
+            (now + 3600, now + 86400, now - 7200),
+        )
+        pid = conn.execute("SELECT last_insert_rowid()").fetchone()[0]
+        conn.execute(
+            "INSERT INTO channels (product_id, platform, adapter, target, baseline_cents, last_price_cents, next_run_at, enabled) "
+            "VALUES (?, 'taobao', 'commerce', 'https://item.taobao.com/item.htm?id=111', 30000, 30000, 0, 1)",
+            (pid,),
+        )
+        cid = conn.execute("SELECT last_insert_rowid()").fetchone()[0]
+        conn.execute(
+            "INSERT INTO price_history (channel_id, price_cents, stock_status, fetched_at) VALUES (?, 30000, 'unknown', ?)",
+            (cid, now - 7200),
+        )
+        conn.commit()
+        conn.close()
+
+        mod.fetch_channel_data = lambda ch, allow_fallback=False, read_only=False: {
+            "ok": True, "status": 200, "price_cents": 25000, "currency": "CNY",
+            "stock": "unknown", "supports_stock": False, "text": "索尼测试", "link": "https://a",
+            "etag": "", "last_mod": "", "caveats": [],
+        }
+        mod.cmd_tick(argparse.Namespace(due=False, product="", drain=False, limit=10, workers=1, json=True))
+        conn = mod.get_db()
+        self.assertEqual(conn.execute("SELECT COUNT(*) FROM events WHERE product_id = ?", (pid,)).fetchone()[0], 0)
+        # Expire cooldown and tick again with the same new-low price -> MUST alert!
+        conn.execute("UPDATE products SET cooldown_until = 0 WHERE id = ?", (pid,))
+        conn.commit()
+        conn.close()
+        mod.cmd_tick(argparse.Namespace(due=False, product="", drain=False, limit=10, workers=1, json=True))
+        conn = mod.get_db()
+        self.assertEqual(conn.execute("SELECT COUNT(*) FROM events WHERE product_id = ?", (pid,)).fetchone()[0], 1)
+
+        # B. new_c == 0 with changed text must NEVER overwrite last_price_cents with 0
+        mod.fetch_channel_data = lambda ch, allow_fallback=False, read_only=False: {
+            "ok": True, "status": 200, "price_cents": 0, "currency": "CNY",
+            "stock": "unknown", "supports_stock": False, "text": "文本微变无价", "link": "https://a",
+            "etag": "", "last_mod": "", "caveats": [],
+        }
+        conn.close()
+        mod.cmd_tick(argparse.Namespace(due=False, product="", drain=False, limit=10, workers=1, json=True))
+        conn = mod.get_db()
+        self.assertEqual(conn.execute("SELECT last_price_cents FROM channels WHERE id = ?", (cid,)).fetchone()[0], 25000)
+
+        # C. contains: is strictly edge-triggered
+        hit1, _ = mod.evaluate_rule("contains:现货", 0, 0, 0, None, "unknown", "unknown", "索尼 现货", old_text="索尼 预售")
+        hit2, _ = mod.evaluate_rule("contains:现货", 0, 0, 0, None, "unknown", "unknown", "索尼 现货 黑色", old_text="索尼 现货")
+        self.assertTrue(hit1)
+        self.assertFalse(hit2)
+
+        # D. calibrate resets baseline, last_price_cents, and cooldown_until
+        conn.execute("UPDATE products SET cooldown_until = ? WHERE id = ?", (now + 9999, pid))
+        conn.commit()
+        conn.close()
+        mod.cmd_calibrate(argparse.Namespace(product=str(pid), price=229.0, rule="降10%", json=True))
+        conn = mod.get_db()
+        ch_after = conn.execute("SELECT baseline_cents, last_price_cents FROM channels WHERE id = ?", (cid,)).fetchone()
+        p_after = conn.execute("SELECT rule, cooldown_until FROM products WHERE id = ?", (pid,)).fetchone()
+        self.assertEqual(ch_after["baseline_cents"], 22900)
+        self.assertEqual(ch_after["last_price_cents"], 22900)
+        self.assertEqual(p_after["rule"], "drop>=10%")
+        self.assertEqual(p_after["cooldown_until"], 0)
+        conn.close()
+
+        # E. expand_short_url streaming decompression handles >45KB gzip redirect cleanly
+        rng = random.Random(42)
+        big_body = "".join(rng.choices("abcdefghijklmnopqrstuvwxyz0123456789 ", k=70000))
+        gz_payload = gzip.compress(f"<html><head><title>索尼WH-1000XM5 - 京东</title></head><body>{big_body}</body></html>".encode("utf-8"))
+        seen_third_party_auth = []
+
+        class LocalFaultHandler(http.server.BaseHTTPRequestHandler):
+            def log_message(self, *a): return
+            def do_GET(self):
+                if self.path == "/short":
+                    self.send_response(302)
+                    self.send_header("Location", "/product/100012043978.html")
+                    self.end_headers()
+                elif self.path.startswith("/product/"):
+                    self.send_response(200)
+                    self.send_header("Content-Type", "text/html; charset=utf-8")
+                    self.send_header("Content-Encoding", "gzip")
+                    self.send_header("Content-Length", str(len(gz_payload)))
+                    self.end_headers()
+                    self.wfile.write(gz_payload)
+                elif self.path == "/usd-page":
+                    html_doc = '<html><head><title>Stardew Valley</title><meta itemprop="priceCurrency" content="USD"><meta itemprop="price" content="14.99"></head><body>$14.99</body></html>'.encode("utf-8")
+                    self.send_response(200)
+                    self.send_header("Content-Type", "text/html; charset=utf-8")
+                    self.send_header("Content-Length", str(len(html_doc)))
+                    self.end_headers()
+                    self.wfile.write(html_doc)
+                elif self.path == "/thirdparty-feed":
+                    seen_third_party_auth.append(self.headers.get("Authorization"))
+                    raw_rss = b'<rss><channel><item><title>\xe7\xb4\xa2\xe5\xb0\xbc WH-1000XM5 1299\xe5\x85\x83</title><link>https://x.com/1</link></item></channel></rss>'
+                    self.send_response(200)
+                    self.send_header("Content-Type", "application/xml")
+                    self.send_header("Content-Length", str(len(raw_rss)))
+                    self.end_headers()
+                    self.wfile.write(raw_rss)
+
+        srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), LocalFaultHandler)
+        port = srv.server_address[1]
+        threading.Thread(target=srv.serve_forever, daemon=True).start()
+        try:
+            mod2 = load_pradar_module(self.home)
+            mod2.SHORT_URL_HOSTS = mod2.SHORT_URL_HOSTS + ("127.0.0.1",)
+            exp_u, exp_t = mod2.expand_short_url(f"http://127.0.0.1:{port}/short")
+            self.assertIn("/product/100012043978.html", exp_u)
+            self.assertEqual(exp_t, "索尼WH-1000XM5")
+
+            # F. Foreign currency web page preserves USD and does not attach CNY feed
+            r_usd = self.run_cli("check", f"http://127.0.0.1:{port}/usd-page", "--json")
+            self.assertEqual(r_usd.returncode, 0, r_usd.stderr)
+            usd_out = json.loads(r_usd.stdout)
+            self.assertEqual(len(usd_out["results"]), 1)
+            self.assertEqual(usd_out["results"][0]["currency"], "USD")
+            self.assertEqual(usd_out["results"][0]["price"], "14.99")
+
+            # G. Authorization header is NEVER sent to non-gateway third-party feed host
+            mod2.save_config({**mod2.load_config(), "gateway_base": "https://radar.example.com", "commerce_key": "topsecret"})
+            mod2.fetch_channel_data({
+                "platform": "全网好价", "adapter": "feed",
+                "target": f"http://127.0.0.1:{port}/thirdparty-feed",
+                "fallback_keyword": "索尼 WH-1000XM5", "must_keywords": ["索尼", "WH-1000XM5"],
+            }, read_only=True)
+            self.assertEqual(seen_third_party_auth, [None])
+        finally:
+            srv.shutdown()
+            srv.server_close()
+
+    def test_golden_real_traffic_fixtures_hit_zero_fp_and_full_parity(self):
+        eval_mod_path = ROOT_DIR / "tests" / "eval_fixtures.py"
+        loader = importlib.machinery.SourceFileLoader("eval_fixtures_mod", str(eval_mod_path))
+        spec = importlib.util.spec_from_loader("eval_fixtures_mod", loader)
+        ev = importlib.util.module_from_spec(spec)
+        loader.exec_module(ev)
+        summary = ev.run_eval()
+        self.assertEqual(summary["failures"]["price"], [])
+        self.assertEqual(summary["failures"]["caveats"], [])
+        self.assertEqual(summary["failures"]["smzdm_ingestion"], [])
+        self.assertEqual(summary["failures"]["share_texts"], [])
+        self.assertEqual(summary["failures"]["smzdm_30_groups"], [])
+        self.assertEqual(summary["failures"]["taobao_8_groups"], [])
+        self.assertEqual(summary["failures"]["steam_html"], [])
+
+
+if __name__ == "__main__":
+    unittest.main()

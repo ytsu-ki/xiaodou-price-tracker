@@ -1,0 +1,9 @@
+data/
+logs/
+.env
+gateway/.env
+__pycache__/
+*.pyc
+.DS_Store
+xiaodou-price-radar-ready.zip
+*.bak.*

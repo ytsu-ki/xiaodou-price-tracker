@@ -1,0 +1,125 @@
+{
+  "description": "Shared JS (gateway/server.mjs) & Python (bin/pradar) cross-language parser parity fixtures from real Chinese e-commerce payloads.",
+  "price_cases": [
+    {"id": "p01_yuan_baoyou", "text": "1899元包邮", "expected_cents": 189900},
+    {"id": "p02_yuan_baoyou_paren", "text": "1899元包邮（双重优惠）", "expected_cents": 189900},
+    {"id": "p03_yuan_per_unit", "text": "199元/件", "expected_cents": 19900},
+    {"id": "p04_dizhi", "text": "低至1899元", "expected_cents": 189900},
+    {"id": "p05_jin", "text": "仅1899元", "expected_cents": 189900},
+    {"id": "p06_tejia", "text": "特价1899元", "expected_cents": 189900},
+    {"id": "p07_shoujia_colon", "text": "售价：1899元", "expected_cents": 189900},
+    {"id": "p08_baiyi_space", "text": "百亿补贴 1899元", "expected_cents": 189900},
+    {"id": "p09_baiyi_yen", "text": "百亿补贴¥1899", "expected_cents": 189900},
+    {"id": "p10_guobu_space", "text": "国家补贴 4599元", "expected_cents": 459900},
+    {"id": "p11_title_baoyou", "text": "索尼 WH-1000XM5 1899元包邮", "expected_cents": 189900},
+    {"id": "p12_danjian_weight", "text": "小米14 单件500g装 29.9元", "expected_cents": 2990},
+    {"id": "p13_manjian_dash_quanhou", "text": "满200-30 券后170元", "expected_cents": 17000},
+    {"id": "p14_lijian_quanhou", "text": "立减30 券后170元", "expected_cents": 17000},
+    {"id": "p15_pai2_baoyou", "text": "拍2件，198元包邮", "expected_cents": 19800},
+    {"id": "p16_88vip_baoyou", "text": "88VIP专享 1899元包邮", "expected_cents": 189900},
+    {"id": "p17_lingquan_baoyou", "text": "需领200元券，1899元包邮", "expected_cents": 189900},
+    {"id": "p18_taojinbi", "text": "1109.25元（淘金币可抵89.97元起）", "expected_cents": 110925},
+    {"id": "p19_xuyongquan", "text": "1205元（需用券）", "expected_cents": 120500},
+    {"id": "p20_fan_hongbao", "text": "1254.55元（返5元红包后）", "expected_cents": 125455},
+    {"id": "p21_xumai2_gong", "text": "337元（需买2件，共674元）", "expected_cents": 33700},
+    {"id": "p22_man99_baoyou", "text": "满99元包邮 笔记本电脑 4999元", "expected_cents": 499900},
+    {"id": "p23_usd", "text": "Stardew Valley $14.99", "expected_cents": 1499, "expected_currency": "USD"},
+    {"id": "p24_hashtag_3c", "text": "#数码 #玩转数码3C #潜力作者激励计划", "expected_cents": 0},
+    {"id": "p25_hashtag_v27", "text": "#通用内容生产v27 #数码", "expected_cents": 0},
+    {"id": "p26_deposit_only", "text": "定金100元 预售", "expected_cents": 0},
+    {"id": "p27_coupon_only", "text": "满200减30 领50元优惠券", "expected_cents": 0},
+    {"id": "p28_danjian_price", "text": "单件99元 拍2件更划算", "expected_cents": 9900}
+  ],
+  "caveat_cases": [
+    {"id": "c01_xuyongquan", "text": "1205元（需用券）", "expected_include": ["需领券"]},
+    {"id": "c02_taojinbi", "text": "1109.25元（淘金币可抵89.97元起）", "expected_include": ["需淘金币"]},
+    {"id": "c03_pai10", "text": "拍10件 99元", "expected_include": ["需多件"]},
+    {"id": "c04_mai_liangjian", "text": "买两件折合49.5元", "expected_include": ["需多件"]},
+    {"id": "c05_xumai2", "text": "337元（需买2件，共674元）", "expected_include": ["需多件"]},
+    {"id": "c06_fanka", "text": "返50元猫超卡 实付149元", "expected_include": ["含返卡/红包"]},
+    {"id": "c07_fanhongbao", "text": "1254.55元（返5元红包后）", "expected_include": ["含返卡/红包"]},
+    {"id": "c08_shougou", "text": "新人首购礼金 89元", "expected_include": ["需新人价"]},
+    {"id": "c09_zhibo", "text": "直播间专享 199元", "expected_include": ["需直播间"]},
+    {"id": "c10_jiaoyu", "text": "苹果 MacBook Air 16G 512G 教育优惠 7436.65元", "expected_include": ["需教育优惠"]},
+    {"id": "c11_88vip_guobu", "text": "国家补贴、PLUS会员：海尔波轮洗衣机 609.61元", "expected_include": ["含国补", "需PLUS"]},
+    {"id": "c12_multipack_clean", "text": "维达 超韧抽纸24包家用实惠装 47元", "expected_exclude": ["需多件"]}
+  ],
+  "smzdm_ingestion_cases": [
+    {
+      "id": "s01_yuanchuang_reject",
+      "row": {
+        "article_channel_type": "yuanchuang",
+        "article_title": "华为Mate60Pro降至谷底价，12GB+256GB跌价2000元",
+        "article_price": "#数码 #玩转数码3C #潜力作者激励计划",
+        "article_url": "https://post.smzdm.com/p/an5km54p/",
+        "article_mall": "",
+        "publish_date_lt": "1796150000"
+      },
+      "expected_accepted": false,
+      "reject_reason": "non_deal_channel"
+    },
+    {
+      "id": "s02_timeout_reject",
+      "row": {
+        "article_channel_type": "faxian",
+        "article_is_timeout": "is_timeout",
+        "article_status_name": "过期",
+        "article_title": "索尼 WH-1000XM5 降噪耳机",
+        "article_price": "过期 | 1179.8元",
+        "article_url": "https://www.smzdm.com/p/187100001/",
+        "article_mall": "京东",
+        "publish_date_lt": "1796108252"
+      },
+      "expected_accepted": false,
+      "reject_reason": "expired"
+    },
+    {
+      "id": "s03_soldout_reject",
+      "row": {
+        "article_channel_type": "faxian",
+        "article_is_sold_out": "is_sold_out",
+        "article_status_name": "售罄",
+        "article_title": "华为 Mate 60 Pro 手机 12GB+256GB 雅川青",
+        "article_price": "售罄 | 3999元",
+        "article_url": "https://www.smzdm.com/p/187100002/",
+        "article_mall": "京东",
+        "publish_date_lt": "1796108252"
+      },
+      "expected_accepted": false,
+      "reject_reason": "sold_out"
+    },
+    {
+      "id": "s04_valid_deal",
+      "row": {
+        "article_channel_type": "faxian",
+        "article_is_timeout": "",
+        "article_is_sold_out": "",
+        "article_status_name": "",
+        "article_title": "移动端：索尼 WH-1000XM5 头戴式降噪蓝牙耳机",
+        "article_price": "1109.25元（淘金币可抵89.97元起）",
+        "article_url": "https://www.smzdm.com/p/187162046/",
+        "article_mall": "天猫超市",
+        "publish_date_lt": "1796192894"
+      },
+      "expected_accepted": true,
+      "expected_cents": 110925,
+      "expected_published_at": 1796192894,
+      "expected_currency": "CNY"
+    },
+    {
+      "id": "s05_valid_youhui",
+      "row": {
+        "article_channel_type": "youhui",
+        "article_title": "清风 原木纯品金装系列 有芯卷纸 4层*200g*27卷",
+        "article_price": "48.79元",
+        "article_url": "https://www.smzdm.com/p/187162099/",
+        "article_mall": "京东",
+        "publish_date_lt": "1796112882"
+      },
+      "expected_accepted": true,
+      "expected_cents": 4879,
+      "expected_published_at": 1796112882,
+      "expected_currency": "CNY"
+    }
+  ]
+}

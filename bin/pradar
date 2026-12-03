@@ -1,0 +1,3043 @@
+#!/usr/bin/env python3
+"""
+pradar (小豆 · 电商追踪者 / Xiaodou Price Tracker v1.0) - 面向手机/电脑无技术基础用户的跨平台比价与盯价引擎
+100% Python 3.9+ 标准库 | 全系统兼容 (Linux/macOS/Windows) | 零配置链式降级 | 精准规格防串款与门槛透明
+"""
+
+from __future__ import annotations
+
+import argparse
+import concurrent.futures
+import contextlib
+import functools
+import gzip
+import html as html_mod
+import html.parser
+import json
+import logging
+import logging.handlers
+import os
+import re
+import sqlite3
+import statistics
+import sys
+import time
+import urllib.error
+import urllib.parse
+import urllib.request
+import uuid
+import xml.etree.ElementTree as ET
+import zlib
+from pathlib import Path
+from typing import Any
+
+VERSION = "1.0"
+SCHEMA_VERSION = 4
+
+# 自动定位技能根目录，克隆到任意目录无需安装脚本即可运行
+BASE_DIR = Path(os.environ.get("PRADAR_HOME", Path(__file__).resolve().parent.parent))
+DB_PATH = BASE_DIR / "data" / "radar.db"
+CONFIG_PATH = BASE_DIR / "data" / "config.json"
+LOG_PATH = BASE_DIR / "logs" / "radar.log"
+
+# 作者部署国内公共网关并绑定自定义域名后，填入此处即可让所有用户免配置直连：
+# 例如：DEFAULT_GATEWAY_BASE = "https://radar.yourdomain.com"
+DEFAULT_GATEWAY_BASE = "https://radar.ytsuki.com"
+
+DIRECT_SMZDM_DEALS_URL = (
+    "https://api.smzdm.com/v1/list?keyword={keyword}&type=good_price&category_id=&brand_id=&mall_id=&order=time&limit=20&offset=0"
+)
+FALLBACK_RSS_URL = "https://rsshub.app/smzdm/keyword/{keyword}"
+DEFAULT_DEAL_MAX_AGE_DAYS = max(0, int(os.environ.get("PRADAR_DEAL_MAX_AGE_DAYS", "14") or "14"))
+ALLOWED_SMZDM_CHANNELS = {"faxian", "youhui", "haitao", ""}
+
+CURRENCY_SYMBOLS = {
+    "CNY": "¥",
+    "RMB": "¥",
+    "USD": "$",
+    "EUR": "€",
+    "GBP": "£",
+    "JPY": "JP¥",
+    "HKD": "HK$",
+}
+
+_CACHED_CLIENT_ID = ""
+
+USER_AGENT = (
+    "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 "
+    "(KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
+)
+REQUEST_TIMEOUT = 15
+SHORT_URL_TIMEOUT = 6
+MAX_RESPONSE_BYTES = 5 * 1024 * 1024
+DEFAULT_WORKERS = 5
+FAIL_THRESHOLD = 3
+NO_MATCH_THRESHOLD = 5
+DEFAULT_TTL_DAYS = 30
+CANDIDATE_TTL_SEC = 1800
+CANDIDATE_MAX_BATCHES = 5
+LOCK_LEASE_SEC = 120
+JINA_PREFIX_DEFAULT = "https://r.jina.ai/"
+
+URL_RE = re.compile(r"https?://[^\s<>\"'\]）)】)]+")
+TB_TOKEN_RE = re.compile(r"([¥￥$€£₴₳¢《(]\s*(?:[A-Z]{2}\d{3,4}\s+)?[A-Za-z0-9]{8,16}\s*[¥￥$€£₴₳¢》)])")
+STATIC_RULE_RE = re.compile(r"^(<=|>=|<|>)\s*(\d+(?:\.\d{1,2})?)$")
+PLAIN_NUM_RE = re.compile(r"^[¥￥$]?\s*(\d+(?:\.\d{1,2})?)\s*元?$")
+DROP_RULE_RE = re.compile(r"^(?:drop\s*>=\s*|降(?:价)?\s*)(\d+(?:\.\d+)?)\s*%$", re.IGNORECASE)
+
+SHORT_URL_HOSTS = (
+    "3.cn", "u.jd.com", "m.tb.cn", "e.tb.cn", "s.click.taobao.com",
+    "v.douyin.com", "t.cn", "amzn.to", "dwz.cn",
+)
+LOGIN_WALLED_COMMERCE_HOSTS = (
+    "taobao.com", "tmall.com", "jd.com", "jd.hk", "yiyaojd.com", "jkcsjd.com",
+    "yangkeduo.com", "pinduoduo.com", "jinritemai.com", "douyin.com",
+    "m.tb.cn", "e.tb.cn", "3.cn", "u.jd.com",
+)
+GENERIC_TITLES = (
+    "淘宝", "天猫", "京东", "拼多多", "抖音", "安全验证", "登录", "验证",
+    "跳转", "页面不存在", "404", "access denied", "just a moment",
+)
+PROMO_BRACKET_WORDS = (
+    "淘宝", "天猫", "京东", "拼多多", "抖音", "聚划算", "淘口令",
+    "百亿补贴", "官方旗舰店", "京东自营", "自营", "限时优惠", "官方正品",
+    "7天无理由退货", "大促价保", "极速退款", "官方立减", "直降", "现货",
+)
+LOGIN_URL_HINTS = ("login.taobao.com", "passport.jd.com", "login.yangkeduo.com", "validatecaptcha", "sec.taobao.com")
+BLOCK_TEXT_HINTS = ("请先登录", "扫码登录", "安全验证", "滑块验证", "人机验证", "enter the characters you see")
+
+ACCESSORY_WORDS = (
+    "保护壳", "保护套", "手机壳", "耳机壳", "耳机套", "贴膜", "钢化膜", "保护膜", "手表膜", "手机膜",
+    "水凝膜", "软膜", "陶瓷膜", "微晶膜", "数据线", "充电线", "腕带", "支架", "配件", "替换头",
+    "耳塞套", "收纳袋", "收纳盒", "收纳包", "清洁笔", "滤芯", "刷头", "充电器", "充电头", "底座",
+    "存储卡", "内存卡", "扩容", "风嘴", "包装盒", "只有包装", "手柄", "便携屏", "便携显示器",
+    "副屏", "投影仪", "投影机", "游戏盒装", "卡带", "底盘", "转盘", "镜头",
+    "自拍杆", "云台保护罩", "防滑贴", "鼠标垫", "键帽", "轴体", "笔尖", "笔套", "密封圈",
+)
+# 上下文敏感配件/耗材词（如官方整机标题含“沙砾色表带智能手表”“有钛内胆电饭煲”“自动洗拖布扫地机器人”时放行，单独售卖耗材时拦截）
+CONTEXT_ACCESSORY_RULES = (
+    ("表带", ("智能手表", "gps版", "蜂窝版")),
+    ("内胆", ("电饭煲", "电压力锅", "电炖锅", "保温杯")),
+    ("拖布", ("扫地机器人", "扫拖一体", "扫拖机器人", "洗地机")),
+    ("边刷", ("扫地机器人", "扫拖一体", "扫拖机器人")),
+    ("滚刷", ("扫地机器人", "扫拖一体", "扫拖机器人", "洗地机", "吸尘器")),
+    ("集尘袋", ("扫地机器人", "扫拖一体", "扫拖机器人")),
+    ("清洁液", ("扫地机器人", "扫拖一体", "扫拖机器人", "洗地机")),
+    ("接收器", ("无线鼠标", "蓝牙鼠标", "机械键盘", "无线键盘")),
+    ("滤镜", ("口袋相机", "微单相机", "运动相机", "单反相机")),
+)
+# 剥离新品标题中蹭旧型号的写法（如 "Master4 ... Master3s升级版" / "XM5 ... xm4升级款"）
+UPGRADE_HIJACK_RE = re.compile(r"[A-Za-z0-9._-]{2,20}\s*(?:升级版|升级款|替代款?)", re.IGNORECASE)
+NOISE_ITEM_WORDS = (
+    "二手", "99新", "95新", "9成新", "官翻", "翻新", "开箱机", "资源机", "样机", "展示机", "准新",
+    "官换", "工包", "后封",
+    "仅定金", "预售定金", "空盒", "试用装", "小样", "体验装", "替换装", "单只装", "维修",
+    "手机租", "双卡双待租", "租机", "租赁", "以租代购", "仅激活", "华强北", "平替", "同款",
+)
+OPEN_BOX_RE = re.compile(r"(?<!未)(?:拆包|拆封)")
+# 仅拦截“适用/适配 + 品牌/机型”，避免误伤“全球电压适配”等正文参数
+COMPAT_ACCESSORY_RE = re.compile(
+    r"(?:适用于?|适配于?)\s*(?:苹果|华为|小米|索尼|戴森|任天堂|三星|荣耀|OPPO|VIVO|apple|iphone|ipad|watch|iwatch|airpods|switch|kindle|mate|redmi|hd\d|a7m|米家|海尔|全自动)",
+    re.IGNORECASE,
+)
+BRAND_SYNONYMS: dict[str, tuple[str, ...]] = {
+    "apple": ("apple", "苹果"), "苹果": ("apple", "苹果"),
+    "sony": ("sony", "索尼"), "索尼": ("sony", "索尼"),
+    "huawei": ("huawei", "华为"), "华为": ("huawei", "华为"),
+    "xiaomi": ("xiaomi", "小米"), "小米": ("xiaomi", "小米"),
+    "redmi": ("redmi", "红米"), "红米": ("redmi", "红米"),
+    "dyson": ("dyson", "戴森"), "戴森": ("dyson", "戴森"),
+    "nike": ("nike", "耐克"), "耐克": ("nike", "耐克"),
+    "uniqlo": ("uniqlo", "优衣库"), "优衣库": ("uniqlo", "优衣库"),
+    "canon": ("canon", "佳能"), "佳能": ("canon", "佳能"),
+    "lego": ("lego", "乐高"), "乐高": ("lego", "乐高"),
+    "kindle": ("kindle", "亚马逊"),
+    "switch": ("switch", "任天堂"),
+    "吹风机": ("吹风机", "电吹风"), "电吹风": ("吹风机", "电吹风"),
+    "跑鞋": ("跑鞋", "跑步鞋", "运动鞋"),
+    "波轮洗衣机": ("波轮洗衣机", "洗衣机"),
+    "空气净化器": ("空气净化器", "净化器"),
+}
+CATEGORY_SUFFIXES = (
+    "空气净化器", "波轮洗衣机", "滚筒洗衣机", "洗烘一体机",
+    "净化器", "洗衣机", "吹风机", "电吹风", "羽绒服", "冲锋衣",
+    "跑步鞋", "运动鞋", "越野鞋", "跑鞋", "空调", "冰箱", "电视",
+    "卫衣", "手环", "手表", "耳机", "手机", "抽纸", "卷纸", "洗衣液", "纯牛奶", "牛奶",
+)
+VARIANT_MODIFIERS = (
+    "pro max", "pro+", "ultra", "max", "plus", "mini", "lite", "air", "se", "fe",
+    "至尊版", "青春版", "活力版", "note",
+)
+# 用前后非字母数字边界替代 \b，确保 iPhone16Pro / 华为Mate60Pro 等中文紧贴写法也能准确识别
+SPEC_TOKEN_RE = re.compile(
+    r"(?:"
+    r"(?<!\d)\d+(?:\.\d+)?\s*(?:tb|gb|mb|g|kg|ml|l|w|hz|寸|英寸|匹|升|件装|片|支|颗|粒|包|卷|瓶|箱|盒|码)(?![a-z])"
+    r"|(?<![A-Za-z])(?:pro\s*max|pro\+|ultra|pro|max|plus|mini|air|se|lite|gt|fe|xxxl|xxl|2xl|3xl|xl|xs)(?![A-Za-z])"
+    r"|(?<![A-Za-z0-9])(?:[sml]|xl|xxl|2xl|3xl|xxxl|xs)\s*码"
+    r")",
+    re.IGNORECASE,
+)
+PRICE_NOISE_PATTERNS = (
+    r"满\s*\d+(?:\.\d+)?\s*(?:减|-|—)\s*\d+(?:\.\d+)?",
+    r"(?:立减|直降|再减|优惠|省|返现?|可抵|抵扣|立省|补贴立减|满减)\s*[¥￥]?\s*\d+(?:\.\d+)?\s*元?(?:起)?",
+    r"返\s*\d+(?:\.\d+)?\s*元?\s*(?:猫超卡|超市卡|e卡|京豆|红包|礼品卡|购物金|赠金)",
+    r"定金\s*[¥￥]?\s*\d+(?:\.\d+)?\s*元?",
+    r"(?:运费|邮费|运费险)\s*[¥￥]?\s*\d+(?:\.\d+)?\s*元?",
+    r"(?:领|满\d+享)?\s*\d+(?:\.\d+)?\s*元?\s*(?:优惠|神|消费|惊喜|品类|店铺|满减)?券(?!后)",
+    r"满\s*\d+(?:\.\d+)?\s*元?\s*包邮",
+    r"(?:拍|买|任选|需买)\s*(?:\d+|[两二三四五六七八九十])\s*件",
+    r"88\s*vip",
+)
+CAVEAT_RULES: tuple[tuple[str, str], ...] = (
+    (r"(?:需买|拍|买|任选)\s*(?:[2-9]|1\d|[两二三四五六七八九十])\s*件|多件(?:装|折|立减)?", "需多件"),
+    (r"88\s*vip", "需88VIP"),
+    (r"plus\s*会员|京东\s*plus", "需PLUS"),
+    (r"国补|国家补贴|政府补贴", "含国补"),
+    (r"以旧换新", "需以旧换新"),
+    (r"凑单|跨店满减|满\s*\d+\s*(?:减|-)\s*\d+", "需凑单满减"),
+    (r"消费券|神券|惊喜券|领券|需用券|用券|券后", "需领券"),
+    (r"淘金币", "需淘金币"),
+    (r"返\s*\d+(?:\.\d+)?\s*元?\s*(?:猫超卡|超市卡|e卡|京豆|红包|礼品卡|购物金)", "含返卡/红包"),
+    (r"首购礼金|新人(?:专享|价|礼金)", "需新人价"),
+    (r"直播间", "需直播间"),
+    (r"教育优惠|学生价", "需教育优惠"),
+    (r"拼单|万人团", "需拼单"),
+    (r"百亿补贴", "百亿补贴"),
+)
+HIGH_FRICTION_CAVEATS = {"需多件", "需以旧换新", "需凑单满减"}
+
+
+class AuthRequiredError(RuntimeError):
+    pass
+
+
+def setup_logger() -> logging.Logger:
+    LOG_PATH.parent.mkdir(parents=True, exist_ok=True)
+    logger = logging.getLogger("pradar")
+    if not logger.handlers:
+        logger.setLevel(logging.INFO)
+        h = logging.handlers.RotatingFileHandler(LOG_PATH, maxBytes=3 * 1024 * 1024, backupCount=1, encoding="utf-8")
+        h.setFormatter(logging.Formatter("%(asctime)s [%(levelname)s] %(message)s"))
+        logger.addHandler(h)
+    return logger
+
+
+def _derive_endpoints_from_gateway(base: str) -> tuple[str, str]:
+    b = (base or "").strip().rstrip("/")
+    if b:
+        return (
+            f"{b}/v1/price?query={{query}}&platform={{platform}}",
+            f"{b}/v1/deals?keyword={{keyword}}||{DIRECT_SMZDM_DEALS_URL}",
+        )
+    return ("", DIRECT_SMZDM_DEALS_URL)
+
+
+def load_config() -> dict[str, Any]:
+    env_gw = os.environ.get("PRADAR_GATEWAY_BASE", DEFAULT_GATEWAY_BASE).strip().rstrip("/")
+    default_ep, default_feed = _derive_endpoints_from_gateway(env_gw)
+    cfg: dict[str, Any] = {
+        "gateway_base": env_gw,
+        "commerce_endpoint": os.environ.get("PRADAR_COMMERCE_ENDPOINT", default_ep),
+        "commerce_key": os.environ.get("PRADAR_COMMERCE_KEY", ""),
+        "commerce_method": os.environ.get("PRADAR_COMMERCE_METHOD", "GET"),
+        "commerce_price_path": os.environ.get("PRADAR_COMMERCE_PRICE_PATH", ""),
+        "commerce_link_path": os.environ.get("PRADAR_COMMERCE_LINK_PATH", ""),
+        "jina_prefix": os.environ.get("PRADAR_JINA_PREFIX", JINA_PREFIX_DEFAULT),
+        "jina_key": os.environ.get("PRADAR_JINA_KEY", ""),
+        "jina_fallback": True,
+        "feed_template": os.environ.get("PRADAR_FEED_TEMPLATE", default_feed),
+    }
+    if CONFIG_PATH.is_file():
+        try:
+            saved = json.loads(CONFIG_PATH.read_text(encoding="utf-8"))
+            if isinstance(saved, dict):
+                cfg.update({k: v for k, v in saved.items() if v is not None})
+        except Exception:
+            pass
+    return cfg
+
+
+def save_config(cfg: dict[str, Any]) -> None:
+    CONFIG_PATH.parent.mkdir(parents=True, exist_ok=True)
+    CONFIG_PATH.write_text(json.dumps(cfg, ensure_ascii=False, indent=2), encoding="utf-8")
+
+
+def _table_columns(conn: sqlite3.Connection, table: str) -> set[str]:
+    return {r["name"] for r in conn.execute(f"PRAGMA table_info({table})").fetchall()}
+
+
+def _migrate_schema(conn: sqlite3.Connection) -> None:
+    conn.execute("CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value TEXT NOT NULL)")
+    conn.execute(
+        """
+        CREATE TABLE IF NOT EXISTS candidates (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            batch_id TEXT NOT NULL,
+            created_at INTEGER NOT NULL,
+            items_json TEXT NOT NULL
+        )
+        """
+    )
+
+    row = conn.execute("SELECT sql FROM sqlite_master WHERE type='table' AND name='products'").fetchone()
+    if row is None:
+        conn.executescript(
+            """
+            CREATE TABLE products (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                name TEXT NOT NULL,
+                brand TEXT DEFAULT '',
+                model TEXT DEFAULT '',
+                sku_code TEXT DEFAULT '',
+                spec TEXT DEFAULT '',
+                must_keywords TEXT DEFAULT '[]',
+                exclude_keywords TEXT DEFAULT '[]',
+                single_only INTEGER DEFAULT 0,
+                rule TEXT DEFAULT 'drop>=5%',
+                ref_low_cents INTEGER DEFAULT 0,
+                interval_min INTEGER DEFAULT 60,
+                cooldown_min INTEGER DEFAULT 180,
+                cooldown_until INTEGER DEFAULT 0,
+                expires_at INTEGER NOT NULL,
+                status TEXT DEFAULT 'active',
+                created_at INTEGER NOT NULL
+            );
+
+            CREATE TABLE channels (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                product_id INTEGER NOT NULL,
+                platform TEXT NOT NULL,
+                adapter TEXT NOT NULL,
+                target TEXT NOT NULL,
+                resolved_query TEXT DEFAULT '',
+                extractor TEXT DEFAULT '',
+                item_key TEXT DEFAULT '',
+                track_mode TEXT DEFAULT 'exact_item',
+                currency TEXT DEFAULT 'CNY',
+                supports_stock INTEGER DEFAULT 0,
+                etag TEXT DEFAULT '',
+                last_modified TEXT DEFAULT '',
+                baseline_cents INTEGER DEFAULT 0,
+                last_price_cents INTEGER DEFAULT 0,
+                last_stock TEXT DEFAULT 'unknown',
+                last_text TEXT DEFAULT '',
+                last_caveats TEXT DEFAULT '[]',
+                degraded_reason TEXT DEFAULT '',
+                fail_count INTEGER DEFAULT 0,
+                no_match_count INTEGER DEFAULT 0,
+                next_run_at INTEGER DEFAULT 0,
+                enabled INTEGER DEFAULT 1,
+                FOREIGN KEY(product_id) REFERENCES products(id) ON DELETE CASCADE
+            );
+
+            CREATE TABLE price_history (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                channel_id INTEGER NOT NULL,
+                price_cents INTEGER NOT NULL,
+                stock_status TEXT DEFAULT 'unknown',
+                fetched_at INTEGER NOT NULL,
+                FOREIGN KEY(channel_id) REFERENCES channels(id) ON DELETE CASCADE
+            );
+
+            CREATE TABLE events (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                product_id INTEGER NOT NULL,
+                channel_id INTEGER DEFAULT 0,
+                event_type TEXT NOT NULL,
+                summary TEXT NOT NULL,
+                url TEXT DEFAULT '',
+                created_at INTEGER NOT NULL,
+                dispatched INTEGER DEFAULT 0,
+                FOREIGN KEY(product_id) REFERENCES products(id) ON DELETE CASCADE
+            );
+            """
+        )
+    else:
+        # 迁移旧版 v2 表：移除 products.name 全局 UNIQUE，改为仅活跃商品唯一
+        if "UNIQUE" in (row["sql"] or "").upper():
+            pcols = _table_columns(conn, "products")
+            conn.execute("PRAGMA foreign_keys=OFF;")
+            conn.executescript(
+                """
+                CREATE TABLE products_v3 (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    name TEXT NOT NULL,
+                    brand TEXT DEFAULT '',
+                    model TEXT DEFAULT '',
+                    sku_code TEXT DEFAULT '',
+                    spec TEXT DEFAULT '',
+                    must_keywords TEXT DEFAULT '[]',
+                    exclude_keywords TEXT DEFAULT '[]',
+                    single_only INTEGER DEFAULT 0,
+                    rule TEXT DEFAULT 'drop>=5%',
+                    ref_low_cents INTEGER DEFAULT 0,
+                    interval_min INTEGER DEFAULT 60,
+                    cooldown_min INTEGER DEFAULT 180,
+                    cooldown_until INTEGER DEFAULT 0,
+                    expires_at INTEGER NOT NULL,
+                    status TEXT DEFAULT 'active',
+                    created_at INTEGER NOT NULL
+                );
+                """
+            )
+            common = [c for c in ("id", "name", "brand", "sku_code", "rule", "interval_min", "cooldown_min", "cooldown_until", "expires_at", "status", "created_at") if c in pcols]
+            cols_sql = ", ".join(common)
+            conn.execute(f"INSERT INTO products_v3 ({cols_sql}) SELECT {cols_sql} FROM products")
+            conn.execute("DROP TABLE products")
+            conn.execute("ALTER TABLE products_v3 RENAME TO products")
+            conn.execute("PRAGMA foreign_keys=ON;")
+
+        pcols = _table_columns(conn, "products")
+        for col, ddl in (
+            ("model", "TEXT DEFAULT ''"),
+            ("spec", "TEXT DEFAULT ''"),
+            ("must_keywords", "TEXT DEFAULT '[]'"),
+            ("exclude_keywords", "TEXT DEFAULT '[]'"),
+            ("single_only", "INTEGER DEFAULT 0"),
+            ("ref_low_cents", "INTEGER DEFAULT 0"),
+        ):
+            if col not in pcols:
+                conn.execute(f"ALTER TABLE products ADD COLUMN {col} {ddl}")
+
+        ccols = _table_columns(conn, "channels")
+        for col, ddl in (
+            ("resolved_query", "TEXT DEFAULT ''"),
+            ("item_key", "TEXT DEFAULT ''"),
+            ("track_mode", "TEXT DEFAULT 'exact_item'"),
+            ("currency", "TEXT DEFAULT 'CNY'"),
+            ("supports_stock", "INTEGER DEFAULT 0"),
+            ("last_caveats", "TEXT DEFAULT '[]'"),
+            ("degraded_reason", "TEXT DEFAULT ''"),
+            ("no_match_count", "INTEGER DEFAULT 0"),
+        ):
+            if col not in ccols:
+                conn.execute(f"ALTER TABLE channels ADD COLUMN {col} {ddl}")
+
+    conn.execute("CREATE UNIQUE INDEX IF NOT EXISTS idx_products_active_name ON products(name) WHERE status = 'active'")
+    conn.execute("CREATE INDEX IF NOT EXISTS idx_history_ch_time ON price_history(channel_id, fetched_at)")
+    conn.execute("INSERT OR REPLACE INTO meta (key, value) VALUES ('schema_version', ?)", (str(SCHEMA_VERSION),))
+    conn.execute("INSERT OR IGNORE INTO meta (key, value) VALUES ('client_id', ?)", (uuid.uuid4().hex,))
+
+
+def get_db() -> sqlite3.Connection:
+    DB_PATH.parent.mkdir(parents=True, exist_ok=True)
+    conn = sqlite3.connect(DB_PATH, timeout=10.0)
+    conn.row_factory = sqlite3.Row
+    conn.execute("PRAGMA journal_mode=WAL;")
+    conn.execute("PRAGMA foreign_keys=ON;")
+    _migrate_schema(conn)
+    conn.commit()
+    return conn
+
+
+def get_client_id(create_db: bool = True) -> str:
+    global _CACHED_CLIENT_ID
+    if _CACHED_CLIENT_ID:
+        return _CACHED_CLIENT_ID
+    if DB_PATH.is_file():
+        try:
+            ro = sqlite3.connect(f"file:{DB_PATH}?mode=ro", uri=True, timeout=3.0)
+            try:
+                row = ro.execute("SELECT value FROM meta WHERE key = 'client_id'").fetchone()
+                if row and row[0]:
+                    _CACHED_CLIENT_ID = str(row[0])
+                    return _CACHED_CLIENT_ID
+            finally:
+                ro.close()
+        except Exception:
+            pass
+    if not create_db:
+        _CACHED_CLIENT_ID = uuid.uuid4().hex
+        return _CACHED_CLIENT_ID
+    try:
+        conn = get_db()
+        try:
+            row = conn.execute("SELECT value FROM meta WHERE key = 'client_id'").fetchone()
+            _CACHED_CLIENT_ID = str(row["value"]) if row else uuid.uuid4().hex
+            return _CACHED_CLIENT_ID
+        finally:
+            conn.close()
+    except Exception:
+        return ""
+
+
+def acquire_tick_lock(conn: sqlite3.Connection, lease_sec: int = LOCK_LEASE_SEC) -> str:
+    """跨平台（Linux/macOS/Windows）SQLite 原子租约锁，异常退出后自动过期防死锁。"""
+    token = uuid.uuid4().hex
+    now = int(time.time())
+    conn.isolation_level = None
+    try:
+        conn.execute("BEGIN IMMEDIATE")
+        row = conn.execute("SELECT value FROM meta WHERE key = 'tick_lock_until'").fetchone()
+        locked_until = int(row["value"]) if row and row["value"].isdigit() else 0
+        if locked_until > now:
+            conn.execute("ROLLBACK")
+            return ""
+        conn.execute("INSERT OR REPLACE INTO meta (key, value) VALUES ('tick_lock_token', ?)", (token,))
+        conn.execute("INSERT OR REPLACE INTO meta (key, value) VALUES ('tick_lock_until', ?)", (str(now + lease_sec),))
+        conn.execute("COMMIT")
+        return token
+    except sqlite3.OperationalError:
+        try:
+            conn.execute("ROLLBACK")
+        except Exception:
+            pass
+        return ""
+    finally:
+        conn.isolation_level = ""
+
+
+def release_tick_lock(conn: sqlite3.Connection, token: str) -> None:
+    if not token:
+        return
+    try:
+        row = conn.execute("SELECT value FROM meta WHERE key = 'tick_lock_token'").fetchone()
+        if row and row["value"] == token:
+            conn.execute("DELETE FROM meta WHERE key IN ('tick_lock_token', 'tick_lock_until')")
+            conn.commit()
+    except Exception:
+        pass
+
+
+def fmt_yuan(cents: int) -> str:
+    val = cents / 100.0
+    return f"{val:.2f}".rstrip("0").rstrip(".")
+
+
+def fmt_money(cents: int, currency: str = "CNY") -> str:
+    cur = (currency or "CNY").strip().upper()
+    sym = CURRENCY_SYMBOLS.get(cur, f"{cur} ")
+    return f"{sym}{fmt_yuan(cents)}"
+
+
+def to_cents(val: float) -> int:
+    return int(round(val * 100))
+
+
+def parse_csv_tokens(raw: str | list[str] | None) -> list[str]:
+    if not raw:
+        return []
+    if isinstance(raw, list):
+        items = raw
+    else:
+        items = re.split(r"[,，/|]+", str(raw))
+    out: list[str] = []
+    for it in items:
+        s = str(it).strip()
+        if s and s.lower() not in [x.lower() for x in out]:
+            out.append(s)
+    return out
+
+
+def load_json_list(raw: Any) -> list[str]:
+    if isinstance(raw, list):
+        return [str(x).strip() for x in raw if str(x).strip()]
+    if not raw:
+        return []
+    try:
+        parsed = json.loads(str(raw))
+        return [str(x).strip() for x in parsed if str(x).strip()] if isinstance(parsed, list) else []
+    except Exception:
+        return []
+
+
+def detect_platform(text: str) -> str:
+    low = (text or "").lower()
+    for plat, kws in (
+        ("jd", ("jd.com", "jd.hk", "yiyaojd.com", "jkcsjd.com", "3.cn", "u.jd.com", "京东")),
+        ("taobao", ("taobao.com", "tmall.com", "m.tb.cn", "e.tb.cn", "淘宝", "天猫")),
+        ("douyin", ("jinritemai.com", "douyin.com", "v.douyin.com", "抖音")),
+        ("pdd", ("yangkeduo.com", "pinduoduo.com", "拼多多")),
+        ("amazon", ("amazon.", "amzn.")),
+        ("steam", ("steampowered.com",)),
+        ("smzdm", ("smzdm", "rsshub")),
+    ):
+        if any(k in low for k in kws):
+            return plat
+    return "web"
+
+
+def is_login_walled_url(url: str) -> bool:
+    host = (urllib.parse.urlparse(url or "").hostname or "").lower()
+    return any(host == h or host.endswith("." + h) for h in LOGIN_WALLED_COMMERCE_HOSTS)
+
+
+def _extract_jd_sku(url: str) -> str:
+    s = (url or "").strip()
+    m = re.search(
+        r"(?:(?:item\.jd|item\.yiyaojd|item\.jkcsjd)\.com/|npcitem\.jd\.hk/|/product/|/cps/item/|[?&](?:sku|skuid|wareid)=)(\d{6,16})",
+        s,
+        re.IGNORECASE,
+    )
+    if m:
+        return m.group(1)
+    m_ret = re.search(r"[?&](?:returnurl|to|url)=([^&]+)", s, re.IGNORECASE)
+    if m_ret:
+        dec = urllib.parse.unquote(m_ret.group(1))
+        if dec != s:
+            return _extract_jd_sku(dec)
+    return ""
+
+
+def normalize_url(url: str) -> str:
+    u = (url or "").strip()
+    parsed = urllib.parse.urlparse(u)
+    host = (parsed.hostname or "").lower()
+    qs = urllib.parse.parse_qs(parsed.query)
+    if any(h in host for h in ("jd.com", "jd.hk", "yiyaojd.com", "jkcsjd.com")):
+        sku = _extract_jd_sku(u)
+        if sku:
+            return f"https://item.jd.com/{sku}.html"
+    if ("taobao.com" in host or "tmall.com" in host) and "id" in qs:
+        base = "detail.tmall.com" if "tmall.com" in host else "item.taobao.com"
+        tid = re.sub(r"[^\d]", "", qs["id"][0])
+        if tid:
+            return f"https://{base}/item.htm?id={tid}"
+    if ("yangkeduo.com" in host or "pinduoduo.com" in host) and "goods_id" in qs:
+        gid = re.sub(r"[^\d]", "", qs["goods_id"][0])
+        if gid:
+            return f"https://mobile.yangkeduo.com/goods.html?goods_id={gid}"
+    if "amazon." in host:
+        m = re.search(r"/(?:dp|gp/product)/([A-Z0-9]{10})", parsed.path, re.IGNORECASE)
+        if m:
+            return f"https://{host}/dp/{m.group(1).upper()}"
+    return u
+
+
+def _is_short_url(url: str) -> bool:
+    host = (urllib.parse.urlparse(url).hostname or "").lower()
+    return any(host == h or host.endswith("." + h) for h in SHORT_URL_HOSTS)
+
+
+def _clean_page_title(raw_title: str) -> str:
+    t = html_mod.unescape(re.sub(r"\s+", " ", raw_title or "")).strip()
+    t = re.sub(r"[-_|—–]\s*(?:京东|淘宝网|天猫tmall\.com|天猫|拼多多|抖音商城|亚马逊|Amazon).*$", "", t, flags=re.IGNORECASE).strip()
+    if len(t) < 2:
+        return ""
+    tl = t.lower()
+    if any(g == tl or (len(t) <= 8 and g in tl) for g in GENERIC_TITLES):
+        return ""
+    return t[:60]
+
+
+def _decompress_partial(raw: bytes, enc: str) -> bytes:
+    """流式解压前缀片段，解决 >32KB gzip 页面截断抛 EOFError 的问题。"""
+    e = (enc or "").strip().lower()
+    if e == "gzip":
+        dec = zlib.decompressobj(16 + zlib.MAX_WBITS)
+        return dec.decompress(raw)
+    if e == "deflate":
+        try:
+            return zlib.decompressobj().decompress(raw)
+        except zlib.error:
+            return zlib.decompressobj(-zlib.MAX_WBITS).decompress(raw)
+    return raw
+
+
+def expand_short_url(url: str) -> tuple[str, str]:
+    if not url or not _is_short_url(url):
+        return url, ""
+    req = urllib.request.Request(
+        url,
+        headers={"User-Agent": USER_AGENT, "Accept": "text/html,*/*", "Accept-Encoding": "gzip, deflate"},
+        method="GET",
+    )
+    final_url = url
+    try:
+        with urllib.request.urlopen(req, timeout=SHORT_URL_TIMEOUT) as resp:
+            final_url = normalize_url(resp.geturl() or url)
+            raw = resp.read(32768)
+            enc = resp.headers.get("Content-Encoding", "")
+            charset = resp.headers.get_content_charset() or "utf-8"
+        # 正文解压与 HTML 解析独立容错，确保已拿到的 302 final_url 绝不因正文异常而丢失
+        try:
+            body_bytes = _decompress_partial(raw, enc)
+            snippet = body_bytes.decode(charset, errors="replace")
+            m_js = re.search(r"(?:var\s+(?:url|hrl)\s*=|location\.href\s*=)\s*['\"](https?://[^'\"]+)['\"]", snippet, re.IGNORECASE)
+            if m_js:
+                final_url = normalize_url(m_js.group(1))
+            m_t = re.search(r"<title[^>]*>(.*?)</title>", snippet, re.IGNORECASE | re.DOTALL)
+            title = _clean_page_title(m_t.group(1)) if m_t else ""
+            return final_url, title
+        except Exception:
+            return final_url, ""
+    except Exception:
+        return final_url, ""
+
+
+def _extract_trailing_share_title(text: str) -> str:
+    """提取现代手淘/京东等分享文案中紧跟在短链和口令码（如 CZ005）之后的商品名。"""
+    s = URL_RE.sub(" ", text or "")
+    # 先剥离紧贴口令符号的前导数字（如 "37￥ CZ0001 abCd...￥"），避免误删 "iPhone 16 Pro" 等型号数字
+    s = re.sub(r"(?:^|\s)\d{1,3}(?=[¥￥$€£₴₳¢《(])", " ", s)
+    s = TB_TOKEN_RE.sub(" ", s)
+    s = re.sub(r"【(?:" + "|".join(re.escape(w) for w in PROMO_BRACKET_WORDS) + r")[^】]*】", " ", s)
+    s = re.sub(r"(?:^|\s)[A-Z]{2}\d{3,4}(?=\s|$)", " ", s)
+    s = re.sub(
+        r"(?:点击链接直接打开|或者\s*淘宝搜索直接打开|复制打开淘宝|手机淘宝打开|打开淘宝|打开京东|"
+        r"7天无理由退货|极速退款|大促价保|假一赔四|退货运费险|官方立减|限时立减)",
+        " ",
+        s,
+    )
+    s = re.sub(r"\s+", " ", s).strip(" -|：:「」『』【】()")
+    if len(s) < 4:
+        return ""
+    tl = s.lower()
+    if any(g == tl for g in GENERIC_TITLES):
+        return ""
+    return s[:80]
+
+
+def parse_share_text(raw: str, resolve_short: bool = False) -> dict[str, Any]:
+    text = (raw or "").strip()
+    m_url = URL_RE.search(text)
+    raw_url = m_url.group(0).rstrip(".,;!?，。；！？)") if m_url else ""
+    has_sku_id = bool(raw_url and re.search(r"[?&]skuid=\d+", raw_url, re.IGNORECASE))
+    clean_url = normalize_url(raw_url) if raw_url else ""
+    m_tok = TB_TOKEN_RE.search(text)
+    token = m_tok.group(1).strip() if m_tok else ""
+    if not token and raw_url:
+        m_tk = re.search(r"[?&]tk=([A-Za-z0-9]{8,16})", raw_url)
+        if m_tk:
+            token = m_tk.group(1)
+    title = ""
+    if clean_url or token:
+        promo_neg = "|".join(re.escape(w) for w in PROMO_BRACKET_WORDS)
+        for pat in (r"「([^」]{2,60})」", r"『([^』]{2,60})』", rf"【(?!{promo_neg})([^】]{{2,60}})】"):
+            m = re.search(pat, text)
+            if m:
+                cand_t = m.group(1).strip()
+                if cand_t not in PROMO_BRACKET_WORDS:
+                    title = cand_t
+                    break
+        if not title:
+            title = _extract_trailing_share_title(text)
+    else:
+        title = text[:80]
+    if resolve_short and clean_url and _is_short_url(clean_url):
+        expanded_url, expanded_title = expand_short_url(clean_url)
+        if expanded_url:
+            clean_url = expanded_url
+        if not title and expanded_title:
+            title = expanded_title
+    if not title and not clean_url and not token:
+        title = text[:40]
+    platform = detect_platform(clean_url or text)
+    if token and platform == "web":
+        platform = "taobao"
+    return {
+        "platform": platform,
+        "url": clean_url,
+        "token": token,
+        "title": title,
+        "query": clean_url or token or text,
+        "has_sku_id": has_sku_id,
+    }
+
+
+def validate_rule(rule: str) -> str:
+    r = (rule or "drop>=5%").strip()
+    low = r.lower()
+    if low in ("any", "降价", "任意"):
+        return "any"
+    if low in ("new_low", "new_low_30d", "史低", "新低", "历史新低", "30天新低"):
+        return "new_low"
+    if low in ("restock", "补货", "有货"):
+        return "restock"
+    m_plain = PLAIN_NUM_RE.match(r)
+    if m_plain:
+        return f"<={m_plain.group(1)}"
+    if STATIC_RULE_RE.match(r):
+        return r
+    m_drop = DROP_RULE_RE.match(r)
+    if m_drop:
+        return f"drop>={m_drop.group(1)}%"
+    if r.startswith("contains:") and r[len("contains:"):].strip():
+        return r
+    raise ValueError(f"不支持的规则: {r!r}（可直接写目标价如 250，或 降10% / 史低 / 补货 / 降价）")
+
+
+class HTMLTextExtractor(html.parser.HTMLParser):
+    SKIP_TAGS = {"script", "style", "noscript", "svg", "head"}
+
+    def __init__(self):
+        super().__init__()
+        self._skip: list[str] = []
+        self._chunks: list[str] = []
+        self._in_title = False
+        self.title = ""
+
+    def handle_starttag(self, tag: str, attrs):
+        t = tag.lower()
+        if t == "title":
+            self._in_title = True
+        if t in self.SKIP_TAGS:
+            self._skip.append(t)
+
+    def handle_startendtag(self, tag: str, attrs):
+        return
+
+    def handle_endtag(self, tag: str):
+        t = tag.lower()
+        if t == "title":
+            self._in_title = False
+        if t in self.SKIP_TAGS and t in self._skip:
+            while self._skip:
+                if self._skip.pop() == t:
+                    break
+
+    def handle_data(self, data: str):
+        if self._in_title and not self.title:
+            self.title = data.strip()
+        if not self._skip:
+            s = data.strip()
+            if s:
+                self._chunks.append(s)
+
+    def get_text(self) -> str:
+        return "\n".join(self._chunks)
+
+
+def _decompress(raw: bytes, enc: str) -> bytes:
+    e = (enc or "").strip().lower()
+    if e == "gzip":
+        return gzip.decompress(raw)
+    if e == "deflate":
+        try:
+            return zlib.decompress(raw)
+        except zlib.error:
+            return zlib.decompress(raw, -zlib.MAX_WBITS)
+    return raw
+
+
+def http_fetch(
+    url: str,
+    etag: str = "",
+    last_modified: str = "",
+    headers: dict[str, str] | None = None,
+    method: str = "GET",
+    post_json: dict[str, Any] | None = None,
+) -> tuple[int, str, str, str, str]:
+    hdrs = {"User-Agent": USER_AGENT, "Accept-Encoding": "gzip, deflate", "Accept": "*/*"}
+    if headers:
+        hdrs.update(headers)
+    if etag and method == "GET":
+        hdrs["If-None-Match"] = etag
+    if last_modified and method == "GET":
+        hdrs["If-Modified-Since"] = last_modified
+    body_bytes = None
+    if post_json is not None:
+        body_bytes = json.dumps(post_json, ensure_ascii=False).encode("utf-8")
+        hdrs.setdefault("Content-Type", "application/json; charset=utf-8")
+
+    last_err: Exception | None = None
+    for attempt in range(2):
+        req = urllib.request.Request(url, data=body_bytes, headers=hdrs, method=method)
+        try:
+            with urllib.request.urlopen(req, timeout=REQUEST_TIMEOUT) as resp:
+                raw = resp.read(MAX_RESPONSE_BYTES + 1)
+                if len(raw) > MAX_RESPONSE_BYTES:
+                    raise RuntimeError("响应体超过 5MB 上限")
+                raw = _decompress(raw, resp.headers.get("Content-Encoding", ""))
+                charset = resp.headers.get_content_charset() or "utf-8"
+                return (
+                    resp.status,
+                    raw.decode(charset, errors="replace"),
+                    resp.headers.get("ETag", "") or etag,
+                    resp.headers.get("Last-Modified", "") or last_modified,
+                    resp.geturl() or url,
+                )
+        except urllib.error.HTTPError as exc:
+            if exc.code == 304:
+                return (304, "", etag, last_modified, url)
+            err_body = ""
+            try:
+                err_body = exc.read(512).decode("utf-8", errors="ignore")
+            except Exception:
+                pass
+            last_err = RuntimeError(f"HTTP {exc.code}: {exc.reason} {err_body[:120]}".strip())
+            if 500 <= exc.code < 600 and exc.code != 503 and attempt == 0:
+                time.sleep(0.6)
+                continue
+            raise last_err from exc
+        except (urllib.error.URLError, TimeoutError, OSError) as exc:
+            last_err = RuntimeError(f"网络异常: {getattr(exc, 'reason', exc)}")
+            if attempt == 0:
+                time.sleep(0.6)
+                continue
+            raise last_err from exc
+    raise last_err or RuntimeError("抓取失败")
+
+
+def _json_get(data: Any, path: str) -> Any:
+    if not path:
+        return None
+    curr = data
+    for key in re.sub(r"\[(\d+)\]", r".\1", path).strip(".").split("."):
+        if isinstance(curr, list) and key.isdigit() and int(key) < len(curr):
+            curr = curr[int(key)]
+        elif isinstance(curr, dict) and key in curr:
+            curr = curr[key]
+        else:
+            return None
+    return curr
+
+
+def parse_price_info(text: str) -> tuple[int, str]:
+    """与 gateway/server.mjs parsePriceInfo 保持 100% 一致的规范价格与币种解析。"""
+    raw = str(text or "")
+    cleaned = raw.replace(",", "").replace("，", "")
+    for noise in PRICE_NOISE_PATTERNS:
+        cleaned = re.sub(noise, " ", cleaned, flags=re.IGNORECASE)
+
+    m = re.search(
+        r"(?:券后价?|到手价?|实付价?|百亿补贴价?|补贴后|预估到手|折合|折后价?|秒杀价?|单件价?|低至|仅需?|特价|售价)"
+        r"\s*[:：]?\s*[¥￥]?\s*(\d+(?:\.\d{1,2})?)(?!\d)\s*(?:元)?"
+        r"(?![a-zA-Z]|克|斤|两|升|寸|码|包|卷|瓶|盒|箱|件|袋|片|支|颗|粒|抽|层|个|装)",
+        cleaned,
+        re.IGNORECASE,
+    )
+    if m and float(m.group(1)) > 0:
+        return to_cents(float(m.group(1))), "CNY"
+
+    m = re.search(r"[¥￥]\s*(\d+(?:\.\d{1,2})?)(?!\d)", cleaned)
+    if m and float(m.group(1)) > 0:
+        return to_cents(float(m.group(1))), "CNY"
+
+    m = re.search(r"(?:USD|US\$|\$)\s*(\d+(?:\.\d{1,2})?)(?!\d)", cleaned, re.IGNORECASE)
+    if m and float(m.group(1)) > 0:
+        return to_cents(float(m.group(1))), "USD"
+
+    m = re.search(r"(?<!\d)(\d+(?:\.\d{1,2})?)\s*元(?:\s|$|[（(起包/，,。；;！!）)\[\]])", cleaned)
+    if m and float(m.group(1)) > 0:
+        return to_cents(float(m.group(1))), "CNY"
+
+    if re.fullmatch(r"\s*\d+(?:\.\d{1,2})?\s*", raw):
+        val = float(raw.strip())
+        if val > 0:
+            return to_cents(val), "CNY"
+
+    return 0, ""
+
+
+def parse_price_cents(text: str) -> int:
+    return parse_price_info(text)[0]
+
+
+def extract_slots(text: str) -> dict[str, set[str]]:
+    """结构化属性-值抽取：拆分内存+存储、词边界数字单位、鞋服尺码、型号变体与代际码。"""
+    s = (text or "").lower()
+    slots: dict[str, set[str]] = {"num_units": set(), "variants": set(), "sizes": set(), "models": set()}
+
+    for m in re.finditer(r"(?<!\d)(\d{1,2})\s*(?:gb|g)?\s*\+\s*(\d{2,4})\s*(tb|gb|g|t)(?![a-z])", s):
+        ram, stor, u = m.group(1), m.group(2), m.group(3)
+        u_norm = "tb" if u in ("t", "tb") else "gb"
+        slots["num_units"].add(f"{ram}gb")
+        slots["num_units"].add(f"{stor}{u_norm}")
+
+    for m in re.finditer(
+        r"(?<!\d)(\d+(?:\.\d+)?)\s*(tb|gb|mb|kg|ml|g|l|w|hz|寸|英寸|匹|p|升|包|卷|瓶|箱|盒|袋|片|支|颗|粒)(?![a-z])",
+        s,
+    ):
+        val, u = m.group(1), m.group(2)
+        if val == "5" and u == "g":
+            continue  # 5G 网络制式，非 5GB 容量
+        if u == "p":
+            if float(val) <= 5:
+                u = "匹"
+            else:
+                continue
+        if u == "g":
+            u = "gb" if float(val) in (4, 6, 8, 12, 16, 24, 32, 64, 128, 256, 512) else "g"
+        slots["num_units"].add(f"{val}{u}")
+
+    for m in re.finditer(r"(?<!\d)(\d)\s*t(?![a-z])", s):
+        slots["num_units"].add(f"{m.group(1)}tb")
+
+    for m in re.finditer(r"(?<!\d)(\d{2}(?:\.5)?)\s*码", s):
+        slots["sizes"].add(f"{m.group(1)}码")
+
+    for m in re.finditer(r"(?<![a-z0-9])(xxxl|xxl|2xl|3xl|xl|xs|[sml])\s*码", s):
+        val = "xxl" if m.group(1) == "2xl" else ("xxxl" if m.group(1) == "3xl" else m.group(1))
+        slots["sizes"].add(val)
+
+    for m in re.finditer(r"(?<![a-z0-9])(xxxl|xxl|2xl|3xl|xl|xs)(?![a-z0-9])", s):
+        val = "xxl" if m.group(1) == "2xl" else ("xxxl" if m.group(1) == "3xl" else m.group(1))
+        slots["sizes"].add(val)
+
+    for vm in VARIANT_MODIFIERS:
+        if re.fullmatch(r"[a-z +]+", vm):
+            vm_pat = re.escape(vm).replace(r"\ ", r"\s*")
+            if re.search(rf"(?<![a-z]){vm_pat}(?![a-z])", s):
+                slots["variants"].add(vm)
+        elif vm in s:
+            slots["variants"].add(vm)
+
+    if "pro max" in slots["variants"]:
+        slots["variants"].discard("pro")
+        slots["variants"].discard("max")
+    elif "pro" in slots["variants"] and "max" in slots["variants"]:
+        slots["variants"].add("pro max")
+        slots["variants"].discard("pro")
+        slots["variants"].discard("max")
+    if re.search(r"(?<![a-z])pro(?![a-z])", s) and "pro max" not in slots["variants"] and "pro+" not in slots["variants"]:
+        slots["variants"].add("pro")
+
+    for m in re.finditer(r"(?<![a-z0-9])(?:[a-z]{1,6}[-_]?\d{1,5}[a-z0-9]*|\d{4,6})(?![a-z0-9])", s):
+        tok = m.group(0)
+        if not re.fullmatch(r"\d+(?:gb|tb|mb|ml|kg|g|w|hz|p)", tok):
+            slots["models"].add(tok)
+
+    for m in re.finditer(r"([\u4e00-\u9fff]{2,6})(\d{1,2})(?![0-9.])", s):
+        slots["models"].add(m.group(1) + m.group(2))
+
+    return slots
+
+
+def _is_accessory_or_noise(raw_t: str, full_t: str, prod_hint_lower: str) -> bool:
+    if any(w in raw_t and w not in prod_hint_lower for w in ACCESSORY_WORDS):
+        return True
+    raw_low = raw_t.lower()
+    for word, safe_ctx in CONTEXT_ACCESSORY_RULES:
+        if word in raw_t and word not in prod_hint_lower:
+            if not any(sc in raw_low for sc in safe_ctx):
+                return True
+    if any(w in full_t and w not in prod_hint_lower for w in NOISE_ITEM_WORDS):
+        return True
+    if "拆包" not in prod_hint_lower and "拆封" not in prod_hint_lower and OPEN_BOX_RE.search(full_t):
+        return True
+    if "适用" not in prod_hint_lower and "适配" not in prod_hint_lower and COMPAT_ACCESSORY_RE.search(raw_t):
+        return True
+    return False
+
+
+def _extract_anchor_tokens(name: str) -> list[str]:
+    """提取用于好价匹配的锚点词：保留代际数字（如小米手环9），按品牌+品类后缀切分长中文串。"""
+    stop = {"商品", "全网", "好价", "官网", "自营", "旗舰店", "官方", "同款", "新款", "正品", "包邮", "补贴"}
+    cleaned = re.sub(
+        r"(?<!\d)\d+(?:\.\d+)?\s*(?:tb|gb|mb|kg|ml|g|l|w|hz|寸|英寸|匹|升|包|卷|瓶|箱|码)(?![a-z])",
+        " ",
+        name or "",
+        flags=re.IGNORECASE,
+    )
+    cleaned = re.sub(r"(?<![a-z0-9])(?:xxxl|xxl|2xl|3xl|xl|xs|[sml])\s*码", " ", cleaned, flags=re.IGNORECASE)
+    seen: list[str] = []
+    for seg in re.findall(r"[\u4e00-\u9fff]{2,}\d{1,2}(?![0-9.a-z])|[A-Za-z0-9][A-Za-z0-9._-]{1,}|[\u4e00-\u9fff]{2,}", cleaned):
+        sl = seg.lower()
+        if sl in stop:
+            continue
+        m_zh = re.fullmatch(r"([\u4e00-\u9fff]{4,})(\d{1,2})?", sl)
+        if m_zh:
+            zh, dig = m_zh.group(1), m_zh.group(2) or ""
+            split_done = False
+            for cat in CATEGORY_SUFFIXES:
+                if zh.endswith(cat) and len(zh) > len(cat) + 1:
+                    for part in (zh[:-len(cat)], cat + dig):
+                        if part not in stop and part not in seen:
+                            seen.append(part)
+                    split_done = True
+                    break
+            if split_done:
+                continue
+            if len(zh) >= 6 and not dig:
+                for part in (zh[:2], zh[-2:]):
+                    if part not in stop and part not in seen:
+                        seen.append(part)
+                continue
+        if sl not in seen:
+            seen.append(sl)
+    return seen[:5]
+
+
+def _extract_spec_tokens(text: str) -> list[str]:
+    specs: list[str] = []
+    for m in SPEC_TOKEN_RE.finditer(text or ""):
+        norm = re.sub(r"\s+", "", m.group(0).lower())
+        if norm not in specs:
+            specs.append(norm)
+    return specs[:5]
+
+
+def _token_in_text(token: str, raw_text: str) -> bool:
+    tl = (raw_text or "").lower()
+    compact = re.sub(r"\s+", "", tl)
+    sp = re.sub(r"\s+", "", (token or "").lower())
+    if not sp:
+        return True
+    syns = BRAND_SYNONYMS.get(sp, (sp,))
+    for syn in syns:
+        syn_c = re.sub(r"\s+", "", syn)
+        if re.fullmatch(r"\d+", syn_c):
+            # 防止纯数字型号如 7100/16 误命中 7100s/16e/16G，但仍允许紧贴多字母变体词如 iPhone16Pro
+            if re.search(rf"(?<!\d){re.escape(syn_c)}(?!\d|[a-z](?![a-z]))", tl):
+                return True
+        elif re.fullmatch(r"\d+(?:\.\d+)?(?:gb|g|tb|t|mb|kg|ml|l|w|hz|寸|英寸|匹|升|包|卷|瓶|箱|盒|码)", syn_c):
+            num_m = re.match(r"^(\d+(?:\.\d+)?)(.+)$", syn_c)
+            if num_m:
+                num_s, unit_s = num_m.group(1), num_m.group(2)
+                if unit_s in ("gb", "g"):
+                    if re.search(rf"(?<!\d){re.escape(num_s)}\s*gb?(?![a-z])", tl):
+                        return True
+                elif unit_s in ("tb", "t"):
+                    if re.search(rf"(?<!\d){re.escape(num_s)}\s*tb?(?![a-z])", tl):
+                        return True
+                elif unit_s == "匹":
+                    if re.search(rf"(?<!\d){re.escape(num_s)}\s*(?:匹|p)(?![a-z])", tl):
+                        return True
+                else:
+                    if re.search(rf"(?<!\d){re.escape(num_s)}\s*{re.escape(unit_s)}(?![a-z])", tl):
+                        return True
+        elif re.fullmatch(r"[a-z]+", syn_c):
+            if re.search(rf"(?<![a-z]){re.escape(syn_c)}(?![a-z])", tl):
+                return True
+        elif re.fullmatch(r"[a-z0-9._-]+", syn_c):
+            # 在保留空格的原文 tl 上允许字母与数字间可选空格（如 Mate 60 Pro），同时阻止单字母后缀误配（7100s/K80s/16e）
+            flex = re.sub(r"(?<=[a-z])(?=\d)|(?<=\d)(?=[a-z])", r"\\s*", re.escape(syn_c))
+            if re.search(rf"(?<![a-z0-9]){flex}(?!\d|[a-z](?![a-z]))", tl):
+                return True
+        else:
+            if syn_c in compact:
+                return True
+    return False
+
+
+def _matches_specs(title: str, specs: list[str]) -> bool:
+    if not specs:
+        return True
+    q_slots = extract_slots(" ".join(specs))
+    t_slots = extract_slots(title)
+    if q_slots["num_units"] and not q_slots["num_units"].issubset(t_slots["num_units"]):
+        return False
+    if q_slots["sizes"] and not q_slots["sizes"].issubset(t_slots["sizes"]):
+        return False
+    if q_slots["variants"] and not q_slots["variants"].issubset(t_slots["variants"]):
+        return False
+    extra_vars = t_slots["variants"] - q_slots["variants"]
+    if extra_vars & {"pro max", "pro+", "ultra", "plus", "mini", "lite", "至尊版", "青春版", "note"}:
+        return False
+    return all(_token_in_text(sp, title) for sp in specs if not re.fullmatch(r"(?:xxxl|xxl|2xl|3xl|xl|xs|[sml])码", sp.lower()))
+
+
+def _matches_must(title: str, must_keywords: list[str]) -> bool:
+    if not must_keywords:
+        return True
+    return all(_token_in_text(kw, title) for kw in must_keywords)
+
+
+def _matches_anchors(title: str, anchors: list[str]) -> bool:
+    if not anchors:
+        return True
+    if len(anchors) == 1:
+        return _token_in_text(anchors[0], title)
+    hits = sum(1 for a in anchors if _token_in_text(a, title))
+    need = len(anchors) if len(anchors) <= 2 else max(2, int(len(anchors) * 0.65))
+    return hits >= need
+
+
+def extract_caveats(text: str) -> list[str]:
+    found: list[str] = []
+    for pat, label in CAVEAT_RULES:
+        if re.search(pat, text or "", re.IGNORECASE) and label not in found:
+            found.append(label)
+    return found
+
+
+def parse_stock_status(text: str, explicit: bool = False) -> tuple[str, bool]:
+    low = (text or "").strip().lower()
+    if not low or low == "unknown":
+        return "unknown", False
+    if any(k in low for k in ("已售罄", "无货", "暂时无货", "已下架", "缺货", "out of stock", "outofstock", "soldout")):
+        return "无货", True
+    if any(k in low for k in ("有货", "现货", "instock", "in stock", "preorder")):
+        return "有货", True
+    return ("有货", True) if explicit else ("unknown", False)
+
+
+def extract_jsonld(raw_html: str) -> tuple[int, str, bool, str]:
+    """参考 changedetection.io：优先解析 Schema.org Product/Offer（含 priceCurrency），避免误抓页面推荐栏价格。"""
+    scripts = re.findall(
+        r"<script[^>]+type=[\"']application/ld\+json[\"'][^>]*>(.*?)</script>",
+        raw_html,
+        re.DOTALL | re.IGNORECASE,
+    )
+    prices: list[tuple[int, str]] = []
+    stock = "unknown"
+    supports_stock = False
+
+    def walk(node: Any, in_product: bool = False) -> None:
+        nonlocal stock, supports_stock
+        if isinstance(node, list):
+            for x in node:
+                walk(x, in_product)
+            return
+        if not isinstance(node, dict):
+            return
+        t = str(node.get("@type", "")).lower()
+        is_prod_or_offer = in_product or any(k in t for k in ("product", "offer"))
+        if is_prod_or_offer and ("price" in node or "lowPrice" in node):
+            cur = str(node.get("priceCurrency") or "").strip().upper()
+            for k in ("lowPrice", "price"):
+                if node.get(k) not in (None, ""):
+                    m = re.search(r"(\d+(?:\.\d{1,2})?)", str(node[k]).replace(",", ""))
+                    if m and float(m.group(1)) > 0:
+                        prices.append((to_cents(float(m.group(1))), cur))
+            if node.get("availability") and not supports_stock:
+                st, sup = parse_stock_status(str(node["availability"]))
+                if sup:
+                    stock, supports_stock = st, True
+        for v in node.values():
+            if isinstance(v, (dict, list)):
+                walk(v, is_prod_or_offer)
+
+    for s in scripts:
+        try:
+            walk(json.loads(s.strip()))
+        except Exception:
+            continue
+    if not prices:
+        return 0, stock, supports_stock, ""
+    best_c, best_cur = min(prices, key=lambda x: x[0])
+    return best_c, stock, supports_stock, best_cur
+
+
+def extract_meta_prices(raw_html: str) -> tuple[int, str, bool, str]:
+    prices: list[int] = []
+    stock = "unknown"
+    supports_stock = False
+    currency = ""
+    meta_patterns = (
+        r"<meta[^>]+(?:property|name|itemprop)=[\"'](?:product:price:amount|og:price:amount|price|lowPrice)[\"'][^>]+content=[\"']([^\"']+)[\"']",
+        r"<meta[^>]+content=[\"']([^\"']+)[\"'][^>]+(?:property|name|itemprop)=[\"'](?:product:price:amount|og:price:amount|price|lowPrice)[\"']",
+        r"itemprop=[\"'](?:price|lowPrice)[\"'][^>]+content=[\"']([^\"']+)[\"']",
+    )
+    for pat in meta_patterns:
+        for val in re.findall(pat, raw_html, re.IGNORECASE):
+            m = re.search(r"(\d+(?:\.\d{1,2})?)", val.replace(",", ""))
+            if m and float(m.group(1)) > 0:
+                prices.append(to_cents(float(m.group(1))))
+    cur_m = re.search(
+        r"(?:property|name|itemprop)=[\"'](?:product:price:currency|og:price:currency|priceCurrency)[\"'][^>]+content=[\"']([A-Za-z]{3})[\"']",
+        raw_html,
+        re.IGNORECASE,
+    ) or re.search(
+        r"<meta[^>]+content=[\"']([A-Za-z]{3})[\"'][^>]+(?:property|name|itemprop)=[\"'](?:product:price:currency|og:price:currency|priceCurrency)[\"']",
+        raw_html,
+        re.IGNORECASE,
+    )
+    if cur_m:
+        currency = cur_m.group(1).upper()
+    avail_m = re.search(
+        r"(?:property|name|itemprop)=[\"'](?:product:availability|og:availability|availability)[\"'][^>]+(?:content|href)=[\"']([^\"']+)[\"']",
+        raw_html,
+        re.IGNORECASE,
+    )
+    if avail_m:
+        stock, supports_stock = parse_stock_status(avail_m.group(1))
+    return (min(prices) if prices else 0), stock, supports_stock, currency
+
+
+def check_login_block(final_url: str, title: str, text: str) -> None:
+    low_u = (final_url or "").lower()
+    if any(h in low_u for h in LOGIN_URL_HINTS):
+        raise AuthRequiredError("目标页触发登录拦截")
+    t_low = (title or "").lower()
+    sample = f"{title}\n{text[:1200]}".lower()
+    if any(kw in t_low or (len(text) < 500 and kw in sample) for kw in BLOCK_TEXT_HINTS):
+        raise AuthRequiredError("页面触发人机/登录验证")
+
+
+def _build_keyword_feed_url(keyword: str, cfg: dict[str, Any]) -> str:
+    raw_tpl = (cfg.get("feed_template") or DIRECT_SMZDM_DEALS_URL).strip()
+    kw = urllib.parse.quote(keyword.strip(), safe="")
+    return "||".join(t.strip().format(keyword=kw) for t in raw_tpl.split("||") if t.strip())
+
+
+def _parse_deals_payload(stripped: str, extractor: str = "") -> tuple[list[dict[str, Any]], bool]:
+    """统一解析网关 /v1/deals JSON、什么值得买原生 JSON（Parse, Don't Validate）及标准 RSS/Atom XML。"""
+    if stripped.startswith(("{", "[")):
+        data = json.loads(stripped)
+        if extractor:
+            val = _json_get(data, extractor)
+            if val is None:
+                raise ValueError(f"JSON 路径不存在: {extractor}")
+            txt = str(val).strip()
+            cents, cur = parse_price_info(txt)
+            return ([{
+                "title": txt, "raw_title": txt, "cents": cents, "currency": cur or "CNY",
+                "link": "", "mall": "", "worthy": 0, "unworthy": 0, "comments": 0, "published_at": 0,
+            }], True)
+
+        # 网关 /v1/deals 标准格式
+        if isinstance(data, dict) and isinstance(data.get("data"), list):
+            out = []
+            for row in data["data"][:20]:
+                if not isinstance(row, dict):
+                    continue
+                title = str(row.get("title") or "").strip()
+                link = str(row.get("link") or "").strip()
+                if not title or "post.smzdm.com" in link.lower():
+                    continue
+                raw_p = row.get("price") or 0
+                if isinstance(raw_p, (int, float)) and raw_p > 0:
+                    cents, cur = to_cents(float(raw_p)), str(row.get("currency") or "CNY").upper()
+                else:
+                    cents, cur = parse_price_info(title)
+                if cents <= 0:
+                    continue
+                try:
+                    pub_ts = int(row.get("published_at") or 0)
+                except Exception:
+                    pub_ts = 0
+                out.append({
+                    "title": title,
+                    "raw_title": str(row.get("raw_title") or title).strip(),
+                    "cents": cents,
+                    "currency": cur or "CNY",
+                    "link": link,
+                    "mall": str(row.get("mall") or "").strip(),
+                    "worthy": int(row.get("worthy") or 0),
+                    "unworthy": int(row.get("unworthy") or 0),
+                    "comments": int(row.get("comments") or 0),
+                    "published_at": pub_ts,
+                })
+            return (out, False)
+
+        # 直连什么值得买 api.smzdm.com/v1/list 格式（入站即拒绝社区长文/过期/售罄/无价条目）
+        rows = _json_get(data, "data.rows")
+        if isinstance(rows, list):
+            out = []
+            for row in rows[:20]:
+                if not isinstance(row, dict):
+                    continue
+                ch_type = str(row.get("article_channel_type") or "").strip().lower()
+                link = str(row.get("article_url") or row.get("article_link") or "").strip()
+                if "post.smzdm.com" in link.lower() or (ch_type and ch_type not in ALLOWED_SMZDM_CHANNELS):
+                    continue
+                if str(row.get("article_is_timeout") or "").strip() or str(row.get("article_is_sold_out") or "").strip():
+                    continue
+                status_name = str(row.get("article_status_name") or "").strip()
+                price_txt = html_mod.unescape(re.sub(r"<[^>]+>", " ", str(row.get("article_price") or ""))).strip()
+                if status_name in ("过期", "售罄", "已售罄") or re.match(r"^(?:过期|售罄|已售罄)\s*\|", price_txt):
+                    continue
+                title = html_mod.unescape(re.sub(r"<[^>]+>", " ", str(row.get("article_title") or ""))).strip()
+                if not title:
+                    continue
+                cents, cur = parse_price_info(price_txt)
+                if cents <= 0:
+                    cents, cur = parse_price_info(title)
+                if cents <= 0:
+                    continue
+                pub_raw = row.get("publish_date_lt") or row.get("timesort") or row.get("article_timesort") or 0
+                try:
+                    pub_ts = int(str(pub_raw).strip())
+                except Exception:
+                    pub_ts = 0
+                combined = f"{title} {price_txt}".strip() if price_txt and price_txt not in title else title
+                out.append({
+                    "title": combined,
+                    "raw_title": title,
+                    "cents": cents,
+                    "currency": cur or "CNY",
+                    "link": link,
+                    "mall": str(row.get("article_mall") or "").strip(),
+                    "worthy": int(row.get("article_worthy") or 0),
+                    "unworthy": int(row.get("article_unworthy") or 0),
+                    "comments": int(row.get("article_comment") or 0),
+                    "published_at": pub_ts,
+                })
+            return (out, False)
+
+        raise ValueError("未识别的 JSON 好价格式")
+
+    root = ET.fromstring(stripped)
+    entries = [el for el in root.iter() if el.tag.split("}", 1)[-1].lower() in ("item", "entry")]
+    out = []
+    for entry in entries[:20]:
+        title, link = "", ""
+        for child in entry:
+            name = child.tag.split("}", 1)[-1].lower()
+            if name == "title" and child.text and not title:
+                title = re.sub(r"\s+", " ", child.text).strip()
+            elif name == "link" and not link:
+                link = child.attrib.get("href", "").strip() or (child.text.strip() if child.text else "")
+        if title:
+            cents, cur = parse_price_info(title)
+            out.append({
+                "title": title, "raw_title": title, "cents": cents, "currency": cur or "CNY",
+                "link": link, "mall": "", "worthy": 0, "unworthy": 0, "comments": 0, "published_at": 0,
+            })
+    return (out, False)
+
+
+def _pick_with_outlier_floor(pool: list[dict[str, Any]]) -> dict[str, Any]:
+    """经真实样本对比验证：N>=3 时用 0.40×中位数底线剔除极端低价噪点，同时不误杀 20%-55% 正常特价。"""
+    if len(pool) >= 3:
+        med = statistics.median(c["cents"] for c in pool)
+        filtered = [c for c in pool if c["cents"] >= med * 0.40]
+        if filtered:
+            pool = filtered
+    return min(pool, key=lambda c: c["cents"])
+
+
+def _select_best_deal(
+    deals: list[dict[str, Any]],
+    prod_raw: str,
+    must_keywords: list[str],
+    exclude_keywords: list[str],
+    spec_hint: str,
+    single_only: bool,
+    max_age_days: int = DEFAULT_DEAL_MAX_AGE_DAYS,
+    now_ts: int | None = None,
+    return_stale: bool = False,
+) -> Any:
+    query_all = f"{prod_raw} {' '.join(must_keywords)} {spec_hint}"
+    prod_hint = query_all.lower()
+    anchors = _extract_anchor_tokens(prod_raw)
+    q_slots = extract_slots(query_all)
+    extra_excludes = [x.lower() for x in exclude_keywords if x]
+    now = int(now_ts if now_ts is not None else time.time())
+
+    # 紧凑代际配对（带左词边界与单字母后缀防误配，拦住 "iPhone 18 ... 16+1T" 与 "iPhone 16e"）
+    paired_model_re = None
+    m_pair = re.search(r"(?<![a-z])(iphone|小米|红米|redmi|mate|paperwhite|手环|k|r)\s*(\d{1,2})(?![0-9a-z])", prod_hint)
+    if m_pair:
+        paired_model_re = re.compile(
+            rf"(?<![a-z]){re.escape(m_pair.group(1))}\s*{re.escape(m_pair.group(2))}(?!\d|[a-z](?![a-z]))",
+            re.IGNORECASE,
+        )
+    # 仅在查询指定了具体型号、变体或英文产品线时启用严格变体互斥（纯中文泛品类如“科沃斯扫地机器人”不误杀 T50 PRO/mini2）
+    enforce_variant_excl = bool(
+        q_slots["models"] or q_slots["variants"] or paired_model_re or re.search(r"[a-z]{2,}", prod_hint)
+    )
+
+    fresh_candidates: list[dict[str, Any]] = []
+    stale_candidates: list[dict[str, Any]] = []
+
+    for d in deals:
+        title = d["title"]
+        raw_t = d.get("raw_title") or title
+        match_t = UPGRADE_HIJACK_RE.sub(" ", raw_t)
+        tl = title.lower()
+        if any(w in tl for w in extra_excludes):
+            continue
+        if _is_accessory_or_noise(raw_t, title, prod_hint):
+            continue
+        if d.get("unworthy", 0) >= 5 and d.get("unworthy", 0) > d.get("worthy", 0) * 2:
+            continue
+        if must_keywords:
+            if not _matches_must(match_t, must_keywords):
+                continue
+        elif not _matches_anchors(match_t, anchors):
+            continue
+        if paired_model_re and not paired_model_re.search(match_t):
+            continue
+
+        t_slots = extract_slots(raw_t)
+        if not q_slots["num_units"].issubset(t_slots["num_units"]):
+            continue
+        if not q_slots["sizes"].issubset(t_slots["sizes"]):
+            continue
+        if not q_slots["variants"].issubset(t_slots["variants"]):
+            continue
+        if enforce_variant_excl:
+            extra_vars = t_slots["variants"] - q_slots["variants"]
+            if extra_vars & {"pro max", "pro+", "ultra", "plus", "mini", "lite", "至尊版", "青春版", "note"}:
+                continue
+            if "pro" in extra_vars and "pro" not in prod_hint:
+                continue
+        if re.search(r"\bswitch\b", prod_hint) and not re.search(r"switch\s*2", prod_hint):
+            if ("游戏" in raw_t or "日版" in raw_t or "盒装" in raw_t) and "主机" not in raw_t and "掌机" not in raw_t and "多国语言" not in raw_t:
+                continue
+
+        caveats = extract_caveats(title)
+        if single_only and "需多件" in caveats:
+            continue
+        cents = d.get("cents") or parse_price_cents(title)
+        if cents <= 0:
+            continue
+        friction = sum(1 for c in caveats if c in HIGH_FRICTION_CAVEATS)
+        cand = {**d, "cents": cents, "caveats": caveats, "friction": friction}
+
+        pub_ts = int(d.get("published_at") or 0)
+        if max_age_days > 0 and pub_ts > 0 and (now - pub_ts) > max_age_days * 86400:
+            cand["age_days"] = max(1, int((now - pub_ts) / 86400))
+            stale_candidates.append(cand)
+        else:
+            fresh_candidates.append(cand)
+
+    best_fresh = None
+    if fresh_candidates:
+        clean_priced = [c for c in fresh_candidates if c["friction"] == 0]
+        best_fresh = _pick_with_outlier_floor(clean_priced or fresh_candidates)
+
+    if not return_stale:
+        return best_fresh
+
+    best_stale = None
+    if not best_fresh and stale_candidates:
+        # 历史参考优先展示最近一条匹配的陈旧好价
+        best_stale = max(stale_candidates, key=lambda c: int(c.get("published_at") or 0))
+    return best_fresh, best_stale
+
+
+def _same_origin_host(url: str, ref_url: str) -> bool:
+    if not url or not ref_url:
+        return False
+    u1 = urllib.parse.urlparse(url)
+    u2 = urllib.parse.urlparse(ref_url)
+    return bool(u1.scheme and u1.netloc and u1.scheme.lower() == u2.scheme.lower() and u1.netloc.lower() == u2.netloc.lower())
+
+
+def _degrade_commerce_to_fallback(
+    ch: dict[str, Any], cfg: dict[str, Any], reason: str, read_only: bool = False
+) -> dict[str, Any]:
+    """运行时链式降级：commerce 不可用/未配置/无佣金时，自动尝试非登录墙 web 或全网同款好价 feed。"""
+    info = parse_share_text(ch["target"], resolve_short=True)
+    if info["url"] and not is_login_walled_url(info["url"]):
+        res = fetch_channel_data({**ch, "adapter": "web", "target": info["url"]}, allow_fallback=False, read_only=read_only)
+        if res["ok"]:
+            res["resolved_adapter"] = "web"
+            res["resolved_target"] = info["url"]
+            res["track_mode"] = "web_page"
+            res["degraded_reason"] = reason
+            return res
+
+    kw = ch.get("fallback_keyword") or info["title"] or ch.get("pname") or ""
+    if kw and not kw.endswith("商品"):
+        feed_url = _build_keyword_feed_url(kw, cfg)
+        res = fetch_channel_data(
+            {**ch, "adapter": "feed", "target": feed_url, "fallback_keyword": kw},
+            allow_fallback=False,
+            read_only=read_only,
+        )
+        if res["ok"]:
+            res["resolved_adapter"] = "feed"
+            res["resolved_target"] = feed_url
+            res["resolved_platform"] = "全网好价"
+            res["track_mode"] = "keyword_deal"
+            res["degraded_reason"] = reason
+            return res
+        return {"ok": False, "error": f"{reason}，且全网好价暂未查到同款（{res.get('error', '无结果')}）", "auth_error": False}
+    return {"ok": False, "error": f"{reason}，且未提取到有效商品名，请补充商品名以开启全网好价盯价", "auth_error": False}
+
+
+def fetch_channel_data(ch: dict[str, Any], allow_fallback: bool = True, read_only: bool = False) -> dict[str, Any]:
+    adapter = ch["adapter"]
+    target = ch["target"]
+    extractor = ch.get("extractor") or ""
+    cfg = load_config()
+    cid = ch.get("client_id") or get_client_id(create_db=not read_only)
+
+    if adapter == "commerce" and not (cfg.get("commerce_endpoint") or "").strip():
+        return _degrade_commerce_to_fallback(ch, cfg, "未配置公共查价网关，已自动切换为全网同款好价", read_only=read_only)
+
+    try:
+        if adapter == "commerce":
+            ep = (cfg.get("commerce_endpoint") or "").strip()
+            info = parse_share_text(target)
+            query_for_gw = (ch.get("resolved_query") or "").strip() or info["query"]
+            title_hint = (ch.get("fallback_keyword") or info["title"] or ch.get("pname") or "").strip()
+            if title_hint.endswith("商品"):
+                title_hint = ""
+            key = (cfg.get("commerce_key") or "").strip()
+            method = (cfg.get("commerce_method") or "GET").upper()
+            hdrs: dict[str, str] = {}
+            if key and "{apikey}" not in ep:
+                hdrs["Authorization"] = f"Bearer {key}"
+            if cid:
+                hdrs["X-Pradar-Client"] = cid
+            url = ep.format(
+                query=urllib.parse.quote(query_for_gw, safe=""),
+                platform=urllib.parse.quote(ch["platform"] or info["platform"], safe=""),
+                apikey=urllib.parse.quote(key, safe=""),
+            )
+            if method == "GET" and title_hint and "title=" not in url:
+                sep = "&" if "?" in url else "?"
+                url = f"{url}{sep}title={urllib.parse.quote(title_hint, safe='')}"
+            try:
+                if method == "POST":
+                    st, body, _, _, _ = http_fetch(
+                        url, headers=hdrs, method="POST",
+                        post_json={"query": query_for_gw, "platform": ch["platform"] or info["platform"], "title": title_hint},
+                    )
+                else:
+                    st, body, _, _, _ = http_fetch(url, headers=hdrs, method="GET")
+                data = json.loads(body)
+                paths = [p for p in (extractor, cfg.get("commerce_price_path")) if p] + [
+                    "data.actual_price", "data.actualPrice", "data.final_price", "data.coupon_price", "data.price",
+                    "actual_price", "actualPrice", "final_price", "coupon_price", "price",
+                ]
+                raw_p = next((_json_get(data, p) for p in paths if _json_get(data, p) not in (None, "", 0, "0")), None)
+                if raw_p is None:
+                    raise ValueError(str(_json_get(data, "error") or "查价接口未返回有效价格"))
+                m = re.search(r"(\d+(?:\.\d{1,2})?)", str(raw_p).replace(",", ""))
+                if not m:
+                    raise ValueError(f"无法解析价格: {raw_p}")
+                link_paths = [p for p in (cfg.get("commerce_link_path"),) if p] + ["data.link", "data.url", "link", "url"]
+                item_link = next((_json_get(data, p) for p in link_paths if isinstance(_json_get(data, p), str) and _json_get(data, p).startswith("http")), "")
+                item_title = str(_json_get(data, "data.title") or _json_get(data, "title") or "").strip()
+                resolved_q = str(_json_get(data, "data.resolved_query") or "").strip()
+                currency = str(_json_get(data, "data.currency") or _json_get(data, "currency") or "CNY").strip().upper() or "CNY"
+                stock_raw = str(_json_get(data, "data.stock") or _json_get(data, "stock") or "unknown")
+                sup_stock_val = _json_get(data, "data.supports_stock")
+                stock_val, sup_stock = parse_stock_status(stock_raw)
+                if sup_stock_val is not None:
+                    sup_stock = bool(sup_stock_val)
+                caveats = load_json_list(_json_get(data, "data.caveats"))
+                if item_title:
+                    for c in extract_caveats(item_title):
+                        if c not in caveats:
+                            caveats.append(c)
+                gw_warnings = load_json_list(_json_get(data, "data.warnings"))
+                if (ch.get("has_sku_id") or info.get("has_sku_id")) and (ch["platform"] == "taobao" or info["platform"] == "taobao"):
+                    sku_warn = "当前淘宝链接包含多规格参数（skuId），联盟接口可能返回默认/起步价"
+                    if sku_warn not in gw_warnings:
+                        gw_warnings.append(sku_warn)
+                out_res: dict[str, Any] = {
+                    "ok": True,
+                    "status": st,
+                    "price_cents": to_cents(float(m.group(1))),
+                    "currency": currency,
+                    "stock": stock_val,
+                    "supports_stock": sup_stock,
+                    "text": item_title,
+                    "link": item_link or info["url"],
+                    "etag": "",
+                    "last_mod": "",
+                    "title": item_title,
+                    "shop": str(_json_get(data, "data.shop") or "").strip(),
+                    "caveats": caveats,
+                    "warnings": gw_warnings,
+                    "item_key": str(_json_get(data, "data.item_key") or ""),
+                    "track_mode": str(_json_get(data, "data.track_mode") or "exact_item"),
+                    "degraded_reason": "",
+                }
+                if resolved_q:
+                    out_res["resolved_query"] = resolved_q
+                return out_res
+            except Exception as comm_exc:
+                if allow_fallback:
+                    plat_name = {"pdd": "拼多多", "douyin": "抖音", "jd": "京东", "taobao": "淘宝"}.get(ch["platform"], ch["platform"])
+                    short_reason = f"{plat_name}单品直查暂不可用（{str(comm_exc)[:48]}），已自动转为全网同款好价"
+                    return _degrade_commerce_to_fallback(ch, cfg, short_reason, read_only=read_only)
+                raise
+
+        if adapter == "web":
+            st, body, etag, lm, final_url = http_fetch(target, ch.get("etag", ""), ch.get("last_modified", ""))
+            if st == 304:
+                return {"ok": True, "status": 304, "etag": etag, "last_mod": lm}
+            parser = HTMLTextExtractor()
+            parser.feed(body)
+            parser.close()
+            clean = parser.get_text()
+            check_login_block(final_url, parser.title, clean)
+
+            cents, stock, sup_stock, currency = extract_jsonld(body)
+            if not cents:
+                m_cents, m_stock, m_sup, m_cur = extract_meta_prices(body)
+                cents = m_cents
+                if m_cur:
+                    currency = m_cur
+                if m_sup and not sup_stock:
+                    stock, sup_stock = m_stock, True
+            if not cents:
+                cents, p_cur = parse_price_info(clean)
+                if p_cur and not currency:
+                    currency = p_cur
+            if not sup_stock:
+                t_stock, t_sup = parse_stock_status(clean)
+                if t_sup:
+                    stock, sup_stock = t_stock, True
+
+            if not cents and cfg.get("jina_fallback", True):
+                j_prefix = (cfg.get("jina_prefix") or JINA_PREFIX_DEFAULT).rstrip("/") + "/"
+                j_hdrs = {"Accept": "text/plain"}
+                if cfg.get("jina_key"):
+                    j_hdrs["Authorization"] = f"Bearer {cfg['jina_key']}"
+                st, j_body, _, _, _ = http_fetch(f"{j_prefix}{target}", headers=j_hdrs)
+                check_login_block(target, "", j_body)
+                cents, j_cur = parse_price_info(j_body)
+                if j_cur and not currency:
+                    currency = j_cur
+                j_stock, j_sup = parse_stock_status(j_body)
+                if j_sup:
+                    stock, sup_stock = j_stock, True
+
+            if not cents:
+                raise ValueError("未能从页面识别价格")
+            return {
+                "ok": True,
+                "status": st,
+                "price_cents": cents,
+                "currency": currency or "CNY",
+                "stock": stock,
+                "supports_stock": sup_stock,
+                "text": "",
+                "link": target,
+                "etag": etag,
+                "last_mod": lm,
+                "title": _clean_page_title(parser.title),
+                "caveats": [],
+                "warnings": [],
+                "item_key": "",
+                "track_mode": "web_page",
+                "degraded_reason": "",
+            }
+
+        if adapter == "feed":
+            urls_to_try = [u.strip() for u in target.split("||") if u.strip()]
+            st, etag, lm = 0, "", ""
+            deals: list[dict[str, Any]] = []
+            is_scalar = False
+            last_feed_err: Exception | None = None
+            gw_ref = (cfg.get("gateway_base") or cfg.get("commerce_endpoint") or "").strip()
+            for idx, u in enumerate(urls_to_try):
+                try:
+                    req_hdrs: dict[str, str] = {}
+                    if _same_origin_host(u, gw_ref):
+                        if cid:
+                            req_hdrs["X-Pradar-Client"] = cid
+                        if cfg.get("commerce_key"):
+                            req_hdrs["Authorization"] = f"Bearer {cfg['commerce_key']}"
+                    elif "api.smzdm.com" in u:
+                        req_hdrs["Referer"] = "https://search.smzdm.com/"
+                    # ETag/Last-Modified 仅用于主源，避免跨镜像误传缓存头
+                    req_etag = ch.get("etag", "") if idx == 0 else ""
+                    req_lm = ch.get("last_modified", "") if idx == 0 else ""
+                    st, body, etag, lm, _ = http_fetch(u, req_etag, req_lm, headers=req_hdrs)
+                    if st == 304:
+                        last_feed_err = None
+                        break
+                    deals, is_scalar = _parse_deals_payload(body.strip(), extractor)
+                    last_feed_err = None
+                    if deals or idx == len(urls_to_try) - 1:
+                        break
+                except Exception as exc:
+                    last_feed_err = exc
+                    continue
+            if last_feed_err is not None:
+                raise last_feed_err
+            if st == 304:
+                return {"ok": True, "status": 304, "etag": etag, "last_mod": lm}
+
+            if is_scalar and deals:
+                d0 = deals[0]
+                cavs = extract_caveats(d0["title"])
+                return {
+                    "ok": True, "status": st, "price_cents": d0["cents"], "currency": d0.get("currency", "CNY"),
+                    "stock": "unknown", "supports_stock": False, "text": d0["title"], "link": target,
+                    "etag": etag, "last_mod": lm, "caveats": cavs, "warnings": [], "track_mode": "keyword_deal",
+                    "item_key": "", "degraded_reason": "",
+                }
+
+            prod_raw = ch.get("pname") or ch.get("fallback_keyword") or ""
+            must_kw = load_json_list(ch.get("must_keywords"))
+            excl_kw = load_json_list(ch.get("exclude_keywords"))
+            spec_hint = str(ch.get("spec") or "")
+            single_only = bool(ch.get("single_only"))
+
+            best, best_stale = _select_best_deal(
+                deals, prod_raw, must_kw, excl_kw, spec_hint, single_only, return_stale=True
+            )
+            if not best:
+                stale_ref = None
+                if best_stale:
+                    stale_ref = {
+                        "price": fmt_yuan(best_stale["cents"]),
+                        "currency": best_stale.get("currency", "CNY"),
+                        "age_days": best_stale.get("age_days", 0),
+                        "title": best_stale["title"],
+                        "mall": best_stale.get("mall", ""),
+                        "link": best_stale.get("link", ""),
+                    }
+                return {
+                    "ok": True, "status": 204, "no_match": True, "stale_reference": stale_ref,
+                    "price_cents": 0, "currency": "CNY", "stock": "unknown", "supports_stock": False,
+                    "text": "", "link": target, "etag": etag, "last_mod": lm,
+                    "caveats": [], "warnings": [], "track_mode": "keyword_deal", "item_key": "", "degraded_reason": "",
+                }
+
+            mall_prefix = f"[{best['mall']}] " if best.get("mall") else ""
+            display_text = f"{mall_prefix}{best['title']}"
+            if best["caveats"]:
+                display_text = f"{display_text} [门槛:{'/'.join(best['caveats'])}]"
+            return {
+                "ok": True,
+                "status": st,
+                "price_cents": best["cents"],
+                "currency": best.get("currency", "CNY"),
+                "stock": "unknown",
+                "supports_stock": False,
+                "text": display_text,
+                "link": best["link"] or target,
+                "etag": etag,
+                "last_mod": lm,
+                "caveats": best["caveats"],
+                "warnings": [],
+                "track_mode": "keyword_deal",
+                "item_key": "",
+                "degraded_reason": "",
+                "top_deals": deals[:5],
+            }
+
+        raise ValueError(f"不支持的适配器: {adapter}")
+    except AuthRequiredError as exc:
+        return {"ok": False, "error": str(exc), "auth_error": True}
+    except Exception as exc:
+        return {"ok": False, "error": str(exc), "auth_error": False}
+
+
+def _static_cmp(op: str, a: int, b: int) -> bool:
+    return {"<=": a <= b, "<": a < b, ">=": a >= b, ">": a > b}[op]
+
+
+def evaluate_rule(
+    rule: str,
+    new_cents: int,
+    old_cents: int,
+    baseline_cents: int,
+    min_30d_cents: int | None,
+    old_stock: str,
+    new_stock: str,
+    new_text: str,
+    adapter: str = "",
+    ref_low_cents: int = 0,
+    old_text: str = "",
+) -> tuple[bool, str]:
+    r = (rule or "drop>=5%").strip()
+    low = r.lower()
+
+    if low == "restock":
+        hit = old_stock == "无货" and new_stock == "有货"
+        return hit, "补货上架" if hit else ""
+
+    if r.startswith("contains:"):
+        kw = r[len("contains:"):].strip().lower()
+        # 严格边沿触发：上次未包含且本次首次包含才触发，避免标题微变反复骚扰
+        hit = bool(kw) and (kw in (new_text or "").lower()) and (kw not in (old_text or "").lower())
+        return hit, f"命中关键词:{kw}" if hit else ""
+
+    if new_cents <= 0:
+        return False, ""
+
+    m_static = STATIC_RULE_RE.match(r)
+    if m_static:
+        op, num_s = m_static.groups()
+        target_c = to_cents(float(num_s))
+        if adapter == "feed" and op in ("<=", "<") and new_cents < int(target_c * 0.30):
+            return False, ""
+        now_met = _static_cmp(op, new_cents, target_c)
+        if not now_met:
+            return False, ""
+        # 防涨价误报：对于 <= / < 规则，若上次已达标且本次没有更便宜，不重复触发
+        if op in ("<=", "<") and old_cents > 0 and _static_cmp(op, old_cents, target_c) and new_cents >= old_cents:
+            return False, ""
+        if op in (">=", ">") and old_cents > 0 and _static_cmp(op, old_cents, target_c) and new_cents <= old_cents:
+            return False, ""
+        return True, f"达到目标价 {r}"
+
+    m_drop = DROP_RULE_RE.match(r)
+    if m_drop:
+        pct_need = float(m_drop.group(1))
+        ref = baseline_cents or old_cents
+        if ref <= 0 or new_cents >= ref:
+            return False, ""
+        if adapter == "feed" and new_cents < int(ref * 0.30):
+            return False, ""
+        drop_pct = ((ref - new_cents) / ref) * 100.0
+        if drop_pct < pct_need:
+            return False, ""
+        # 防反弹误报：若上次就已满足降幅，且本次反而涨价或持平，不触发提醒
+        if old_cents > 0:
+            old_drop_pct = ((ref - old_cents) / ref) * 100.0
+            if old_drop_pct >= pct_need and new_cents >= old_cents:
+                return False, ""
+        return True, f"较基准价降 {drop_pct:.1f}%"
+
+    if low in ("new_low", "new_low_30d"):
+        lows = [x for x in (min_30d_cents, ref_low_cents if ref_low_cents > 0 else None) if x is not None and x > 0]
+        if not lows:
+            return False, ""
+        ref_min = min(lows)
+        if adapter == "feed" and new_cents < int(ref_min * 0.30):
+            return False, ""
+        return (new_cents < ref_min), "创近期新低"
+
+    if low == "any":
+        return (new_cents < old_cents if old_cents > 0 else False), "价格下调"
+
+    return False, ""
+
+
+def get_30d_min_cents(conn: sqlite3.Connection, channel_id: int, now: int) -> int | None:
+    row = conn.execute(
+        "SELECT MIN(price_cents) AS m FROM price_history WHERE channel_id = ? AND price_cents > 0 AND fetched_at >= ?",
+        (channel_id, now - 30 * 86400),
+    ).fetchone()
+    return row["m"] if row and row["m"] is not None else None
+
+
+def build_sibling_compare(
+    conn: sqlite3.Connection, product_id: int, cur_channel_id: int, cur_cents: int, currency: str = "CNY"
+) -> str:
+    cur = (currency or "CNY").upper()
+    sibs = conn.execute(
+        "SELECT platform, last_price_cents, currency FROM channels "
+        "WHERE product_id = ? AND id != ? AND enabled = 1 AND last_price_cents > 0 AND UPPER(COALESCE(currency, 'CNY')) = ? "
+        "ORDER BY last_price_cents ASC",
+        (product_id, cur_channel_id, cur),
+    ).fetchall()
+    if not sibs:
+        return ""
+    parts = [f"{s['platform']} {fmt_money(s['last_price_cents'], s['currency'])}" for s in sibs[:3]]
+    if cur_cents > 0 and cur_cents <= sibs[0]["last_price_cents"]:
+        return f"当前最低（其他: {' / '.join(parts)}）"
+    return f"同款对比：{' / '.join(parts)}"
+
+
+def resolve_product(conn: sqlite3.Connection, target: str) -> sqlite3.Row:
+    if target.isdigit():
+        row = conn.execute("SELECT * FROM products WHERE id = ?", (int(target),)).fetchone()
+        if row:
+            return row
+    # 优先匹配 active 状态同名商品，避免被历史 bought/expired 记录干扰
+    for where in ("status = 'active' AND name = ?", "name = ?"):
+        exact = conn.execute(f"SELECT * FROM products WHERE {where} ORDER BY id DESC LIMIT 1", (target,)).fetchone()
+        if exact:
+            return exact
+    rows = conn.execute("SELECT * FROM products WHERE status = 'active' AND name LIKE ?", (f"%{target}%",)).fetchall()
+    if not rows:
+        rows = conn.execute("SELECT * FROM products WHERE name LIKE ?", (f"%{target}%",)).fetchall()
+    if len(rows) == 1:
+        return rows[0]
+    if len(rows) > 1:
+        raise SystemExit("匹配到多个商品，请用 ID: " + ", ".join(f"[{r['id']}]{r['name']}" for r in rows))
+    raise SystemExit(f"未找到商品: {target}")
+
+
+def _compute_next_interval_min(base_min: int, rule: str, new_cents: int, fail_count: int) -> int:
+    if fail_count > 0:
+        return min(base_min * min(2 ** fail_count, 8), 720)
+    m = STATIC_RULE_RE.match((rule or "").strip())
+    if m and m.group(1) in ("<=", "<") and new_cents > 0:
+        target_c = to_cents(float(m.group(2)))
+        if target_c > 0 and target_c < new_cents <= int(target_c * 1.05):
+            return min(base_min, 30)
+    return base_min
+
+
+def cmd_parse(args):
+    print(json.dumps(parse_share_text(args.text, resolve_short=not args.no_expand), ensure_ascii=False, indent=2))
+
+
+def cmd_stage(args):
+    raw = sys.stdin.read() if args.json_input == "-" else args.json_input
+    items = json.loads(raw)
+    if not isinstance(items, list) or not items:
+        raise SystemExit("ERROR: 候选清单必须为非空 JSON 数组")
+    with contextlib.closing(get_db()) as conn:
+        now = int(time.time())
+        batch_id = uuid.uuid4().hex[:8]
+        conn.execute(
+            "INSERT INTO candidates (batch_id, created_at, items_json) VALUES (?, ?, ?)",
+            (batch_id, now, json.dumps(items, ensure_ascii=False)),
+        )
+        conn.execute(
+            "DELETE FROM candidates WHERE id NOT IN (SELECT id FROM candidates ORDER BY id DESC LIMIT ?)",
+            (CANDIDATE_MAX_BATCHES,),
+        )
+        conn.commit()
+    out = {"staged": len(items), "batch_id": batch_id, "ttl_sec": CANDIDATE_TTL_SEC}
+    print(json.dumps(out, ensure_ascii=False) if args.json else f"STAGED={len(items)} BATCH={batch_id}")
+
+
+def cmd_check(args):
+    """只读即时查价/跨平台比价，严格不写磁盘、不建库。"""
+    cfg = load_config()
+    info = parse_share_text(args.query, resolve_short=True)
+    must_kw = parse_csv_tokens(args.must)
+    excl_kw = parse_csv_tokens(args.exclude)
+    spec = (args.spec or "").strip()
+    name = args.name or info["title"] or f"{info['platform']}商品"
+
+    channels_to_check: list[dict[str, Any]] = []
+    if info["url"] or info["token"]:
+        adapter = "commerce" if info["platform"] in ("taobao", "jd", "pdd", "douyin") else "web"
+        channels_to_check.append({
+            "platform": info["platform"],
+            "adapter": adapter,
+            "target": info["query"],
+            "has_sku_id": info.get("has_sku_id", False),
+            "extractor": "",
+            "fallback_keyword": name,
+            "must_keywords": must_kw,
+            "exclude_keywords": excl_kw,
+            "spec": spec,
+            "single_only": args.single_only,
+        })
+    else:
+        channels_to_check.append({
+            "platform": "全网好价",
+            "adapter": "feed",
+            "target": _build_keyword_feed_url(name, cfg),
+            "extractor": "",
+            "fallback_keyword": name,
+            "must_keywords": must_kw,
+            "exclude_keywords": excl_kw,
+            "spec": spec,
+            "single_only": args.single_only,
+        })
+
+    primary_res = fetch_channel_data(channels_to_check[0], read_only=True)
+    results_out: list[dict[str, Any]] = []
+    stale_ref = primary_res.get("stale_reference")
+    primary_currency = str(primary_res.get("currency") or "CNY").upper()
+
+    if primary_res["ok"] and not primary_res.get("no_match"):
+        if not args.name and name.endswith("商品") and primary_res.get("title"):
+            name = primary_res["title"][:60]
+        results_out.append({
+            "platform": primary_res.get("resolved_platform") or channels_to_check[0]["platform"],
+            "track_mode": primary_res.get("track_mode", "exact_item"),
+            "price": fmt_yuan(primary_res["price_cents"]) if primary_res.get("price_cents") else None,
+            "currency": primary_currency,
+            "stock": primary_res.get("stock", "unknown"),
+            "supports_stock": bool(primary_res.get("supports_stock")),
+            "caveats": primary_res.get("caveats", []),
+            "warnings": primary_res.get("warnings", []),
+            "shop": primary_res.get("shop", ""),
+            "title": primary_res.get("title") or primary_res.get("text") or name,
+            "link": primary_res.get("link") or channels_to_check[0]["target"],
+            "degraded_reason": primary_res.get("degraded_reason", ""),
+        })
+
+    primary_adapter = primary_res.get("resolved_adapter") or channels_to_check[0]["adapter"]
+    # 仅人民币商品自动附加中文全网好价对比，外币页面保持独立展示不混算人民币
+    if primary_adapter in ("commerce", "web") and primary_currency == "CNY" and name and not name.endswith("商品"):
+        feed_ch = {
+            "platform": "全网好价",
+            "adapter": "feed",
+            "target": _build_keyword_feed_url(name, cfg),
+            "extractor": "",
+            "fallback_keyword": name,
+            "must_keywords": must_kw,
+            "exclude_keywords": excl_kw,
+            "spec": spec,
+            "single_only": args.single_only,
+        }
+        feed_res = fetch_channel_data(feed_ch, allow_fallback=False, read_only=True)
+        if feed_res["ok"] and not feed_res.get("no_match") and feed_res.get("price_cents"):
+            results_out.append({
+                "platform": "全网好价",
+                "track_mode": "keyword_deal",
+                "price": fmt_yuan(feed_res["price_cents"]),
+                "currency": str(feed_res.get("currency") or "CNY").upper(),
+                "stock": "unknown",
+                "supports_stock": False,
+                "caveats": feed_res.get("caveats", []),
+                "warnings": [],
+                "shop": "",
+                "title": feed_res.get("text", ""),
+                "link": feed_res.get("link", ""),
+                "degraded_reason": "",
+            })
+        elif not stale_ref and feed_res.get("stale_reference"):
+            stale_ref = feed_res["stale_reference"]
+
+    if not results_out:
+        err_msg = primary_res.get("error") or f"近 {DEFAULT_DEAL_MAX_AGE_DAYS} 天暂未查到符合规格的可靠好价（可适当放宽关键词或贴商品链接）"
+        if args.json:
+            payload: dict[str, Any] = {"ok": False, "name": name, "error": err_msg}
+            if stale_ref:
+                payload["stale_reference"] = stale_ref
+            print(json.dumps(payload, ensure_ascii=False))
+        else:
+            print(f"CHECK_EMPTY: {err_msg}", file=sys.stderr)
+            if stale_ref:
+                sym = CURRENCY_SYMBOLS.get(stale_ref.get("currency", "CNY"), "")
+                print(
+                    f"历史参考（{stale_ref['age_days']}天前）：{sym}{stale_ref['price']} | {stale_ref['title'][:60]} | {stale_ref['link']}",
+                    file=sys.stderr,
+                )
+        sys.exit(1)
+
+    if args.json:
+        out_json: dict[str, Any] = {"ok": True, "name": name, "results": results_out}
+        if stale_ref:
+            out_json["stale_reference"] = stale_ref
+        print(json.dumps(out_json, ensure_ascii=False, indent=2))
+        return
+
+    print(f"=== 即时查价：{name} ===")
+    for r in results_out:
+        cur = r.get("currency", "CNY")
+        sym = CURRENCY_SYMBOLS.get(cur, f"{cur} ")
+        p_s = f"{sym}{r['price']}" if r["price"] else "暂无报价"
+        cav_s = f"（{'/'.join(r['caveats'])}）" if r["caveats"] else "（单件直购/无特殊门槛）"
+        mode_map = {"exact_item": "单品直查", "title_matched": "标题核验匹配", "web_page": "网页直抓"}
+        mode_s = mode_map.get(r["track_mode"], "全网同款")
+        shop_s = f" [{r['shop']}]" if r.get("shop") else ""
+        print(f"- {r['platform']}[{mode_s}]{shop_s} {p_s}{cav_s} | {r['link']}")
+        if r["degraded_reason"]:
+            print(f"  提示：{r['degraded_reason']}")
+        for w in r.get("warnings", []):
+            print(f"  注意：{w}")
+    if stale_ref:
+        sym = CURRENCY_SYMBOLS.get(stale_ref.get("currency", "CNY"), "")
+        print(f"  历史参考（{stale_ref['age_days']}天前）：{sym}{stale_ref['price']} | {stale_ref['title'][:50]}")
+
+
+def _parse_channel_spec(spec: str) -> dict[str, str]:
+    parts = spec.split(":", 2)
+    if len(parts) < 3 or parts[1] not in ("commerce", "web", "feed"):
+        raise ValueError(f"渠道格式需为 platform:adapter:url，当前: {spec}")
+    plat, adapter, target = parts[0].strip(), parts[1].strip(), parts[2].strip()
+    if adapter != "commerce":
+        target = normalize_url(target)
+    return {"platform": plat, "adapter": adapter, "target": target, "extractor": ""}
+
+
+def _save_product_and_channels(
+    name: str,
+    brand: str,
+    model: str,
+    sku_code: str,
+    spec: str,
+    must_keywords: list[str],
+    exclude_keywords: list[str],
+    single_only: bool,
+    rule: str,
+    ref_low_cents: int,
+    interval: int,
+    cooldown: int,
+    ttl_days: int,
+    valid_pairs: list[tuple[dict[str, Any], dict[str, Any]]],
+    failed_msgs: list[str],
+    dry_run: bool,
+    as_json: bool,
+    baseline_override_cents: int = 0,
+) -> None:
+    warnings: list[str] = []
+    if rule == "restock" and not any(res.get("supports_stock") for _, res in valid_pairs):
+        warnings.append("当前渠道不支持实时库存检测，补货提醒可能无法触发")
+    if all(res.get("no_match") for _, res in valid_pairs) and baseline_override_cents <= 0:
+        warnings.append(f"近 {DEFAULT_DEAL_MAX_AGE_DAYS} 天全网好价暂未搜到同款现价，已开启持续监听；可随时告诉我你看到的当前价来校准基准")
+    for _, res in valid_pairs:
+        if res.get("degraded_reason") and res["degraded_reason"] not in warnings:
+            warnings.append(res["degraded_reason"])
+        for w in res.get("warnings") or []:
+            if w and w not in warnings:
+                warnings.append(w)
+
+    if dry_run:
+        preview = [
+            {
+                "platform": res.get("resolved_platform") or ch["platform"],
+                "adapter": res.get("resolved_adapter") or ch["adapter"],
+                "track_mode": res.get("track_mode", "exact_item"),
+                "currency": str(res.get("currency") or "CNY").upper(),
+                "price": fmt_yuan(baseline_override_cents or res["price_cents"]) if (baseline_override_cents or res["price_cents"]) else res.get("text", "")[:40],
+                "shop": res.get("shop", ""),
+                "stock": res.get("stock", "unknown"),
+                "supports_stock": bool(res.get("supports_stock")),
+                "caveats": res.get("caveats", []),
+            }
+            for ch, res in valid_pairs
+        ]
+        if as_json:
+            print(json.dumps({"dry_run": True, "name": name, "rule": rule, "channels": preview, "warnings": warnings, "failed": failed_msgs}, ensure_ascii=False))
+        else:
+            print(f"DRY_RUN_OK | {name} | 规则: {rule}")
+            for p in preview:
+                cav = f" [{'/'.join(p['caveats'])}]" if p["caveats"] else ""
+                sym = CURRENCY_SYMBOLS.get(p["currency"], f"{p['currency']} ")
+                p_disp = f"{sym}{p['price']}" if p["price"] and p["price"][0].isdigit() else p["price"]
+                print(f"  - {p['platform']}({p['track_mode']}): {p_disp} ({p['stock']}){cav}")
+            for w in warnings:
+                print(f"  WARNING: {w}")
+        return
+
+    now = int(time.time())
+    with contextlib.closing(get_db()) as conn:
+        expires_at = now + ttl_days * 86400
+        try:
+            cur = conn.execute(
+                """
+                INSERT INTO products (
+                    name, brand, model, sku_code, spec, must_keywords, exclude_keywords,
+                    single_only, rule, ref_low_cents, interval_min, cooldown_min, expires_at, status, created_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'active', ?)
+                """,
+                (
+                    name, brand, model, sku_code, spec,
+                    json.dumps(must_keywords, ensure_ascii=False),
+                    json.dumps(exclude_keywords, ensure_ascii=False),
+                    1 if single_only else 0,
+                    rule, ref_low_cents, interval, cooldown, expires_at, now,
+                ),
+            )
+            pid = cur.lastrowid
+        except sqlite3.IntegrityError:
+            raise SystemExit(f"ERROR: 已有正在盯价的同名商品: {name}")
+
+        next_run = now + interval * 60
+        added_channels = []
+        for ch, res in valid_pairs:
+            final_plat = res.get("resolved_platform") or ch["platform"]
+            final_adapter = res.get("resolved_adapter") or ch["adapter"]
+            # 数据溯源：仅在适配器发生降级时更新 target；派生加密 ID 存入 resolved_query，绝不覆盖用户原链接
+            final_target = res.get("resolved_target") or ch["target"]
+            resolved_query = str(res.get("resolved_query") or ch.get("resolved_query") or "").strip()
+            currency = str(res.get("currency") or "CNY").upper()
+            track_mode = res.get("track_mode") or ("keyword_deal" if final_adapter == "feed" else "exact_item")
+            base_c = baseline_override_cents if baseline_override_cents > 0 else res.get("price_cents", 0)
+            last_c = res.get("price_cents", 0) if res.get("price_cents", 0) > 0 else base_c
+            c_cur = conn.execute(
+                """
+                INSERT INTO channels (
+                    product_id, platform, adapter, target, resolved_query, extractor, item_key, track_mode, currency,
+                    supports_stock, etag, last_modified, baseline_cents, last_price_cents, last_stock, last_text,
+                    last_caveats, degraded_reason, fail_count, no_match_count, next_run_at, enabled
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, 0, ?, 1)
+                """,
+                (
+                    pid, final_plat, final_adapter, final_target, resolved_query, ch.get("extractor", ""),
+                    res.get("item_key", ""), track_mode, currency, 1 if res.get("supports_stock") else 0,
+                    res.get("etag", ""), res.get("last_mod", ""),
+                    base_c, last_c, res.get("stock", "unknown"), res.get("text", ""),
+                    json.dumps(res.get("caveats", []), ensure_ascii=False),
+                    res.get("degraded_reason", ""), next_run,
+                ),
+            )
+            cid = c_cur.lastrowid
+            if last_c > 0:
+                conn.execute(
+                    "INSERT INTO price_history (channel_id, price_cents, stock_status, fetched_at) VALUES (?, ?, ?, ?)",
+                    (cid, last_c, res.get("stock", "unknown"), now),
+                )
+            added_channels.append({
+                "platform": final_plat,
+                "adapter": final_adapter,
+                "track_mode": track_mode,
+                "currency": currency,
+                "shop": res.get("shop", ""),
+                "supports_stock": bool(res.get("supports_stock")),
+                "price": fmt_yuan(last_c) if last_c else res.get("text", "")[:30],
+                "baseline": fmt_yuan(base_c) if base_c else "",
+                "caveats": res.get("caveats", []),
+                "degraded_reason": res.get("degraded_reason", ""),
+            })
+        conn.commit()
+
+    if as_json:
+        print(json.dumps({
+            "product_id": pid, "name": name, "spec": spec, "rule": rule, "ttl_days": ttl_days,
+            "channels": added_channels, "warnings": warnings, "failed": failed_msgs,
+        }, ensure_ascii=False))
+    else:
+        chs = " / ".join(
+            f"{c['platform']}({c['track_mode']}) {CURRENCY_SYMBOLS.get(c['currency'], c['currency'] + ' ')}{c['price']}"
+            if c["price"] and c["price"][0].isdigit() else f"{c['platform']} {c['price']}"
+            for c in added_channels
+        )
+        base_cur = added_channels[0]["currency"] if added_channels else "CNY"
+        base_note = f" | 基准价:{fmt_money(baseline_override_cents, base_cur)}" if baseline_override_cents > 0 else ""
+        print(f"WATCHING [{pid}] {name} | 规则:{rule}{base_note} | 有效期:{ttl_days}天 | {chs}")
+        for w in warnings:
+            print(f"WARNING: {w}")
+
+
+def cmd_quick(args):
+    cfg = load_config()
+    info = parse_share_text(args.query, resolve_short=True)
+    rule = validate_rule(args.rule)
+    name = args.name or info["title"] or f"{info['platform']}商品"
+    must_kw = parse_csv_tokens(args.must)
+    excl_kw = parse_csv_tokens(args.exclude)
+    spec = (args.spec or "").strip()
+    baseline_c = to_cents(args.baseline) if args.baseline and args.baseline > 0 else 0
+    ref_low_c = to_cents(args.ref_low) if args.ref_low and args.ref_low > 0 else 0
+
+    if not info["url"] and not info["token"]:
+        ch = {
+            "platform": "全网好价",
+            "adapter": "feed",
+            "target": _build_keyword_feed_url(name, cfg),
+            "extractor": "",
+            "fallback_keyword": name,
+            "must_keywords": must_kw,
+            "exclude_keywords": excl_kw,
+            "spec": spec,
+            "single_only": args.single_only,
+        }
+    elif info["platform"] in ("taobao", "jd", "pdd", "douyin"):
+        ch = {
+            "platform": info["platform"],
+            "adapter": "commerce",
+            "target": info["query"],
+            "has_sku_id": info.get("has_sku_id", False),
+            "extractor": "",
+            "fallback_keyword": name,
+            "must_keywords": must_kw,
+            "exclude_keywords": excl_kw,
+            "spec": spec,
+            "single_only": args.single_only,
+        }
+    else:
+        ch = {
+            "platform": info["platform"],
+            "adapter": "web",
+            "target": info["url"],
+            "extractor": "",
+            "fallback_keyword": name,
+            "must_keywords": must_kw,
+            "exclude_keywords": excl_kw,
+            "spec": spec,
+            "single_only": args.single_only,
+        }
+
+    res = fetch_channel_data(ch, read_only=args.dry_run)
+    if not res["ok"]:
+        print(f"TEST_FAILED: {res['error']}", file=sys.stderr)
+        sys.exit(1)
+
+    if not args.name and name.endswith("商品") and res.get("title"):
+        name = res["title"][:60]
+
+    valid_pairs: list[tuple[dict[str, Any], dict[str, Any]]] = [(ch, res)]
+    primary_adapter = res.get("resolved_adapter") or ch["adapter"]
+    primary_currency = str(res.get("currency") or "CNY").upper()
+    # 外币页面不混挂中文人民币全网好价
+    if not args.no_dual and primary_adapter in ("commerce", "web") and primary_currency == "CNY" and name and not name.endswith("商品"):
+        feed_ch = {
+            "platform": "全网好价",
+            "adapter": "feed",
+            "target": _build_keyword_feed_url(name, cfg),
+            "extractor": "",
+            "fallback_keyword": name,
+            "must_keywords": must_kw,
+            "exclude_keywords": excl_kw,
+            "spec": spec,
+            "single_only": args.single_only,
+        }
+        feed_res = fetch_channel_data(feed_ch, allow_fallback=False, read_only=args.dry_run)
+        if feed_res["ok"] and not feed_res.get("no_match") and feed_res.get("status") != 304:
+            valid_pairs.append((feed_ch, feed_res))
+
+    _save_product_and_channels(
+        name=name, brand=args.brand or "", model=args.model or "", sku_code="",
+        spec=spec, must_keywords=must_kw, exclude_keywords=excl_kw, single_only=args.single_only,
+        rule=rule, ref_low_cents=ref_low_c, interval=60, cooldown=180, ttl_days=DEFAULT_TTL_DAYS,
+        valid_pairs=valid_pairs, failed_msgs=[], dry_run=args.dry_run, as_json=args.json,
+        baseline_override_cents=baseline_c,
+    )
+
+
+def cmd_watch(args):
+    cfg = load_config()
+    now = int(time.time())
+    rule = validate_rule(args.rule)
+    baseline_c = to_cents(args.baseline) if args.baseline and args.baseline > 0 else 0
+    ref_low_c = to_cents(args.ref_low) if args.ref_low and args.ref_low > 0 else 0
+    channels_spec: list[dict[str, Any]] = []
+    name = args.name or ""
+    brand = args.brand or ""
+    model = args.model or ""
+    sku_code = args.sku or ""
+    spec = args.spec or ""
+    must_kw = parse_csv_tokens(args.must)
+    excl_kw = parse_csv_tokens(args.exclude)
+
+    if args.candidate is not None:
+        with contextlib.closing(get_db()) as conn:
+            if args.batch:
+                row = conn.execute("SELECT * FROM candidates WHERE batch_id = ?", (args.batch,)).fetchone()
+            else:
+                row = conn.execute("SELECT * FROM candidates ORDER BY id DESC LIMIT 1").fetchone()
+        if not row:
+            raise SystemExit("ERROR: 暂无选品缓存")
+        if now - int(row["created_at"]) > CANDIDATE_TTL_SEC:
+            raise SystemExit("ERROR: 选品缓存已过期")
+        items = json.loads(row["items_json"])
+        idx = args.candidate - 1
+        if idx < 0 or idx >= len(items):
+            raise SystemExit(f"ERROR: 候选序号越界（共 {len(items)} 项）")
+        cand = items[idx]
+        name = name or cand.get("name", "")
+        brand = brand or cand.get("brand", "")
+        model = model or cand.get("model", "")
+        sku_code = sku_code or cand.get("sku_code", "")
+        spec = spec or cand.get("spec", "")
+        must_kw = must_kw or parse_csv_tokens(cand.get("must_keywords"))
+        excl_kw = excl_kw or parse_csv_tokens(cand.get("exclude_keywords"))
+        for ch in cand.get("channels", []):
+            channels_spec.append({
+                "platform": ch.get("platform", detect_platform(ch.get("target", ""))),
+                "adapter": ch.get("adapter", "commerce"),
+                "target": ch.get("target", ""),
+                "extractor": ch.get("extractor", ""),
+                "fallback_keyword": name,
+                "must_keywords": must_kw,
+                "exclude_keywords": excl_kw,
+                "spec": spec,
+                "single_only": args.single_only,
+            })
+        # 兼容最小候选格式（未手写 channels 数组时自动从 url/query 或 name 构建渠道）
+        if not channels_spec:
+            cand_raw = str(cand.get("url") or cand.get("link") or cand.get("query") or "").strip()
+            if cand_raw:
+                info = parse_share_text(cand_raw, resolve_short=True)
+                adapter = "commerce" if info["platform"] in ("taobao", "jd", "pdd", "douyin") else ("web" if info["url"] else "feed")
+                channels_spec.append({
+                    "platform": info["platform"] if adapter != "feed" else "全网好价",
+                    "adapter": adapter,
+                    "target": info["query"] if adapter != "feed" else _build_keyword_feed_url(name or info["title"], cfg),
+                    "has_sku_id": info.get("has_sku_id", False),
+                    "extractor": "",
+                    "fallback_keyword": name or info["title"],
+                    "must_keywords": must_kw,
+                    "exclude_keywords": excl_kw,
+                    "spec": spec,
+                    "single_only": args.single_only,
+                })
+            elif name:
+                channels_spec.append({
+                    "platform": "全网好价",
+                    "adapter": "feed",
+                    "target": _build_keyword_feed_url(name, cfg),
+                    "extractor": "",
+                    "fallback_keyword": name,
+                    "must_keywords": must_kw,
+                    "exclude_keywords": excl_kw,
+                    "spec": spec,
+                    "single_only": args.single_only,
+                })
+
+    if args.share:
+        info = parse_share_text(args.share, resolve_short=True)
+        name = name or info["title"] or f"{info['platform']}商品"
+        adapter = args.adapter or ("commerce" if info["platform"] in ("taobao", "jd", "pdd", "douyin") else "web")
+        channels_spec.append({
+            "platform": info["platform"], "adapter": adapter, "target": info["query"],
+            "has_sku_id": info.get("has_sku_id", False),
+            "extractor": "", "fallback_keyword": name,
+            "must_keywords": must_kw, "exclude_keywords": excl_kw, "spec": spec, "single_only": args.single_only,
+        })
+
+    for spec_s in args.channel or []:
+        c = _parse_channel_spec(spec_s)
+        c.update({"fallback_keyword": name, "must_keywords": must_kw, "exclude_keywords": excl_kw, "spec": spec, "single_only": args.single_only})
+        channels_spec.append(c)
+
+    if not name or not channels_spec:
+        raise SystemExit("ERROR: 必须提供商品名与至少一个渠道")
+
+    cid_once = get_client_id(create_db=not args.dry_run)
+    for c in channels_spec:
+        c["client_id"] = cid_once
+    fetch_fn = functools.partial(fetch_channel_data, read_only=args.dry_run)
+    with concurrent.futures.ThreadPoolExecutor(max_workers=min(DEFAULT_WORKERS, len(channels_spec))) as pool:
+        results = list(pool.map(fetch_fn, channels_spec))
+
+    valid_pairs = [(ch, res) for ch, res in zip(channels_spec, results) if res["ok"]]
+    failed_msgs = [f"{ch['platform']}: {res['error']}" for ch, res in zip(channels_spec, results) if not res["ok"]]
+    if not valid_pairs:
+        print("TEST_FAILED: " + " ; ".join(failed_msgs), file=sys.stderr)
+        sys.exit(1)
+
+    if not args.name and name.endswith("商品") and valid_pairs[0][1].get("title"):
+        name = valid_pairs[0][1]["title"][:60]
+
+    _save_product_and_channels(
+        name=name, brand=brand, model=model, sku_code=sku_code, spec=spec,
+        must_keywords=must_kw, exclude_keywords=excl_kw, single_only=args.single_only,
+        rule=rule, ref_low_cents=ref_low_c, interval=args.interval, cooldown=args.cooldown,
+        ttl_days=args.ttl_days, valid_pairs=valid_pairs, failed_msgs=failed_msgs,
+        dry_run=args.dry_run, as_json=args.json, baseline_override_cents=baseline_c,
+    )
+
+
+def cmd_calibrate(args):
+    with contextlib.closing(get_db()) as conn:
+        prod = resolve_product(conn, args.product)
+        base_c = to_cents(args.price)
+        if base_c <= 0:
+            raise SystemExit("ERROR: 基准价必须大于 0")
+        # 同步校准基准价与当前水位并清零冷却，确保 drop/any/<=/new_low 立即按新基准生效
+        conn.execute(
+            "UPDATE channels SET baseline_cents = ?, last_price_cents = ? WHERE product_id = ?",
+            (base_c, base_c, prod["id"]),
+        )
+        conn.execute("UPDATE products SET cooldown_until = 0 WHERE id = ?", (prod["id"],))
+        new_rule = prod["rule"]
+        if args.rule:
+            new_rule = validate_rule(args.rule)
+            conn.execute("UPDATE products SET rule = ? WHERE id = ?", (new_rule, prod["id"]))
+        ch_cur_row = conn.execute("SELECT currency FROM channels WHERE product_id = ? LIMIT 1", (prod["id"],)).fetchone()
+        cur_code = (ch_cur_row["currency"] if ch_cur_row and ch_cur_row["currency"] else "CNY").upper()
+        conn.commit()
+    if args.json:
+        print(json.dumps({"id": prod["id"], "name": prod["name"], "baseline": fmt_yuan(base_c), "currency": cur_code, "rule": new_rule}, ensure_ascii=False))
+    else:
+        print(f"CALIBRATED [{prod['id']}] {prod['name']} | 基准价:{fmt_money(base_c, cur_code)} | 规则:{new_rule}")
+
+
+def _emit_drain(conn: sqlite3.Connection, limit: int, as_json: bool = False) -> None:
+    rows = conn.execute(
+        """
+        SELECT e.id, e.event_type, e.summary, e.url, e.created_at, p.name, p.rule
+        FROM events e JOIN products p ON e.product_id = p.id
+        WHERE e.dispatched = 0
+        ORDER BY e.created_at ASC LIMIT ?
+        """,
+        (limit,),
+    ).fetchall()
+
+    if not rows:
+        print("[]" if as_json else "NO_DIFF")
+        return
+
+    tag_map = {
+        "diff": "降价提醒", "restock": "补货提醒", "auth": "需要换源",
+        "expired": "到期提醒", "no_match": "关键词提醒", "error": "异常提醒",
+    }
+    if as_json:
+        out = [
+            {"id": r["id"], "type": r["event_type"], "product": r["name"], "summary": r["summary"], "url": r["url"], "created_at": r["created_at"]}
+            for r in rows
+        ]
+        print(json.dumps(out, ensure_ascii=False))
+    else:
+        blocks = []
+        for r in rows:
+            tag = tag_map.get(r["event_type"], "变动提醒")
+            ts = time.strftime("%m-%d %H:%M", time.localtime(r["created_at"]))
+            blocks.append(
+                f"【{tag}】{r['name']}\n"
+                f"变动：{r['summary']}（{ts}）\n"
+                f"链接：{r['url'] or '回复“已买”可关闭监控'}"
+            )
+        print("\n---\n".join(blocks))
+    sys.stdout.flush()
+
+    ids = [r["id"] for r in rows]
+    conn.execute(f"UPDATE events SET dispatched = 1 WHERE id IN ({','.join('?' for _ in ids)})", ids)
+    conn.commit()
+
+
+def _format_price_alert(ch: Any, new_c: int, reason: str, min_30d: int | None, cav_note: str, new_text: str, new_stock: str) -> str:
+    old_c = ch["last_price_cents"]
+    cur = (ch["currency"] if "currency" in ch.keys() and ch["currency"] else "CNY") if hasattr(ch, "keys") else (ch.get("currency") or "CNY")
+    if new_c > 0 and old_c > 0:
+        diff_c = old_c - new_c
+        low_tag = "，创30天新低" if (min_30d is not None and new_c < min_30d) else ""
+        if diff_c > 0:
+            pct = (diff_c / old_c) * 100.0
+            return f"[{ch['platform']}] {fmt_money(old_c, cur)} -> {fmt_money(new_c, cur)}（降 {fmt_money(diff_c, cur)} / -{pct:.1f}%{low_tag}）{cav_note}"
+        if diff_c < 0:
+            pct = (abs(diff_c) / old_c) * 100.0
+            return f"[{ch['platform']}] {fmt_money(old_c, cur)} -> {fmt_money(new_c, cur)}（涨 {fmt_money(abs(diff_c), cur)} / +{pct:.1f}%，{reason}）{cav_note}"
+        return f"[{ch['platform']}] {fmt_money(new_c, cur)}（{reason}{low_tag}）{cav_note}"
+    return f"[{ch['platform']}] {reason}: {new_text[:80] or new_stock}{cav_note}"
+
+
+def cmd_tick(args):
+    logger = setup_logger()
+    conn = get_db()
+    lock_token = acquire_tick_lock(conn)
+    if not lock_token:
+        try:
+            if args.drain:
+                _emit_drain(conn, args.limit, args.json)
+            else:
+                print("SKIPPED_LOCKED")
+        finally:
+            conn.close()
+        return
+
+    try:
+        now = int(time.time())
+        expired = conn.execute(
+            "SELECT id, name FROM products WHERE status = 'active' AND expires_at <= ?", (now,)
+        ).fetchall()
+        for p in expired:
+            conn.execute("UPDATE products SET status = 'expired' WHERE id = ?", (p["id"],))
+            conn.execute(
+                "INSERT INTO events (product_id, event_type, summary, url, created_at, dispatched) VALUES (?, 'expired', ?, '', ?, 0)",
+                (p["id"], "监控已到期自动停止，如需继续盯价直接告诉我即可", now),
+            )
+        if expired:
+            conn.commit()
+
+        base_select = (
+            "SELECT c.*, p.name AS pname, p.rule, p.must_keywords, p.exclude_keywords, p.spec, p.single_only, "
+            "p.ref_low_cents, p.interval_min, p.cooldown_min, p.cooldown_until "
+            "FROM channels c JOIN products p ON c.product_id = p.id "
+        )
+        if args.product:
+            prod = resolve_product(conn, args.product)
+            channels = conn.execute(f"{base_select} WHERE p.id = ? AND c.enabled = 1", (prod["id"],)).fetchall()
+        elif args.due:
+            channels = conn.execute(
+                f"{base_select} WHERE p.status = 'active' AND c.enabled = 1 AND c.next_run_at <= ? ORDER BY c.next_run_at ASC",
+                (now,),
+            ).fetchall()
+        else:
+            channels = conn.execute(
+                f"{base_select} WHERE p.status = 'active' AND c.enabled = 1 ORDER BY c.id ASC"
+            ).fetchall()
+
+        stats = {"checked": len(channels), "hit": 0, "same": 0, "no_match": 0, "deferred": 0, "error": 0}
+        hit_products_this_tick: set[int] = set()
+
+        if channels:
+            # 主线程一次读取 client_id，避免线程池并发调用 get_db() 重复建表与争锁
+            cid_row = conn.execute("SELECT value FROM meta WHERE key = 'client_id'").fetchone()
+            shared_cid = cid_row["value"] if cid_row else ""
+            ch_dicts = [{**dict(c), "client_id": shared_cid} for c in channels]
+            # 巡检阶段禁止把单品直查渠道静默降级为全网好价，避免串价污染单品历史曲线
+            fetch_no_fb = functools.partial(fetch_channel_data, allow_fallback=False, read_only=True)
+            with concurrent.futures.ThreadPoolExecutor(max_workers=min(args.workers, len(ch_dicts))) as pool:
+                results = list(pool.map(fetch_no_fb, ch_dicts))
+
+            for ch, res in zip(channels, results):
+                if not res["ok"]:
+                    fails = ch["fail_count"] + 1
+                    next_min = _compute_next_interval_min(ch["interval_min"], ch["rule"], ch["last_price_cents"], fails)
+                    conn.execute("UPDATE channels SET fail_count = ?, next_run_at = ? WHERE id = ?", (fails, now + next_min * 60, ch["id"]))
+                    if res.get("auth_error") and fails == 1:
+                        conn.execute(
+                            "INSERT INTO events (product_id, channel_id, event_type, summary, url, created_at, dispatched) VALUES (?, ?, 'auth', ?, ?, ?, 0)",
+                            (ch["product_id"], ch["id"], f"[{ch['platform']}] {res['error'][:100]}", ch["target"], now),
+                        )
+                    elif not res.get("auth_error") and fails == FAIL_THRESHOLD:
+                        conn.execute(
+                            "INSERT INTO events (product_id, channel_id, event_type, summary, url, created_at, dispatched) VALUES (?, ?, 'error', ?, ?, ?, 0)",
+                            (ch["product_id"], ch["id"], f"[{ch['platform']}] 连续失败 {fails} 次：{res['error'][:80]}", ch["target"], now),
+                        )
+                    conn.commit()
+                    stats["error"] += 1
+                    continue
+
+                if res.get("no_match"):
+                    nm = ch["no_match_count"] + 1
+                    next_run = now + ch["interval_min"] * 60
+                    conn.execute(
+                        "UPDATE channels SET fail_count = 0, no_match_count = ?, next_run_at = ? WHERE id = ?",
+                        (nm, next_run, ch["id"]),
+                    )
+                    if nm == NO_MATCH_THRESHOLD:
+                        conn.execute(
+                            "INSERT INTO events (product_id, channel_id, event_type, summary, url, created_at, dispatched) VALUES (?, ?, 'no_match', ?, ?, ?, 0)",
+                            (ch["product_id"], ch["id"], f"[{ch['platform']}] 连续 {nm} 次未匹配到符合规格的好价，建议适当放宽关键词", "", now),
+                        )
+                    conn.commit()
+                    stats["no_match"] += 1
+                    continue
+
+                if res["status"] == 304:
+                    conn.execute("UPDATE channels SET fail_count = 0, next_run_at = ? WHERE id = ?", (now + ch["interval_min"] * 60, ch["id"]))
+                    conn.commit()
+                    stats["same"] += 1
+                    continue
+
+                new_c = res.get("price_cents", 0)
+                new_stock = res.get("stock", "unknown")
+                new_text = res.get("text", "")
+                effective_c = new_c if new_c > 0 else ch["last_price_cents"]
+                next_min = _compute_next_interval_min(ch["interval_min"], ch["rule"], effective_c, 0)
+                next_run = now + next_min * 60
+                changed = (new_c > 0 and new_c != ch["last_price_cents"]) or (new_stock != ch["last_stock"]) or (new_text and new_text != ch["last_text"])
+
+                if not changed:
+                    conn.execute(
+                        "UPDATE channels SET etag = ?, last_modified = ?, fail_count = 0, no_match_count = 0, next_run_at = ? WHERE id = ?",
+                        (res.get("etag", ""), res.get("last_mod", ""), next_run, ch["id"]),
+                    )
+                    conn.commit()
+                    stats["same"] += 1
+                    continue
+
+                min_30d = get_30d_min_cents(conn, ch["id"], now)
+                hit, reason = evaluate_rule(
+                    ch["rule"], new_c, ch["last_price_cents"], ch["baseline_cents"],
+                    min_30d, ch["last_stock"], new_stock, new_text,
+                    adapter=ch["adapter"], ref_low_cents=ch["ref_low_cents"], old_text=ch["last_text"],
+                )
+                in_cd = (now < ch["cooldown_until"]) or (ch["product_id"] in hit_products_this_tick)
+
+                # 冷却期延后命中时暂不写入 price_history 与 last_price_cents，确保冷却结束后 new_low/降价提醒不被自身水位吞掉
+                if hit and in_cd:
+                    conn.execute("UPDATE channels SET fail_count = 0, no_match_count = 0, next_run_at = ? WHERE id = ?", (next_run, ch["id"]))
+                    conn.commit()
+                    stats["deferred"] += 1
+                    continue
+
+                if new_c > 0 and new_c != ch["last_price_cents"]:
+                    last_hist = conn.execute(
+                        "SELECT price_cents FROM price_history WHERE channel_id = ? ORDER BY id DESC LIMIT 1",
+                        (ch["id"],),
+                    ).fetchone()
+                    if not last_hist or last_hist["price_cents"] != new_c:
+                        conn.execute(
+                            "INSERT INTO price_history (channel_id, price_cents, stock_status, fetched_at) VALUES (?, ?, ?, ?)",
+                            (ch["id"], new_c, new_stock, now),
+                        )
+
+                cavs = res.get("caveats") or extract_caveats(new_text)
+                cur_code = str(res.get("currency") or ch["currency"] or "CNY").upper()
+                conn.execute(
+                    """
+                    UPDATE channels
+                    SET etag = ?, last_modified = ?, last_price_cents = ?, currency = ?, last_stock = ?, last_text = ?,
+                        last_caveats = ?, fail_count = 0, no_match_count = 0, next_run_at = ?
+                    WHERE id = ?
+                    """,
+                    (
+                        res.get("etag", ""), res.get("last_mod", ""), effective_c, cur_code, new_stock, new_text,
+                        json.dumps(cavs, ensure_ascii=False), next_run, ch["id"],
+                    ),
+                )
+
+                if hit:
+                    ev_type = "restock" if ch["rule"].lower() == "restock" else "diff"
+                    cav_note = f"（{'/'.join(cavs)}）" if cavs else "（单件直购）"
+                    core = _format_price_alert(ch, new_c, reason, min_30d, cav_note, new_text, new_stock)
+                    sib_note = build_sibling_compare(conn, ch["product_id"], ch["id"], new_c, cur_code)
+                    summary = f"{core} | {sib_note}" if sib_note else core
+                    conn.execute(
+                        "INSERT INTO events (product_id, channel_id, event_type, summary, url, created_at, dispatched) VALUES (?, ?, ?, ?, ?, ?, 0)",
+                        (ch["product_id"], ch["id"], ev_type, summary, res.get("link") or ch["target"], now),
+                    )
+                    conn.execute("UPDATE products SET cooldown_until = ? WHERE id = ?", (now + ch["cooldown_min"] * 60, ch["product_id"]))
+                    hit_products_this_tick.add(ch["product_id"])
+                    logger.info("Hit [%s] %s: %s", ch["product_id"], ch["pname"], summary)
+                    stats["hit"] += 1
+                conn.commit()
+
+        conn.execute("DELETE FROM events WHERE dispatched = 1 AND created_at < ?", (now - 30 * 86400,))
+        conn.execute("DELETE FROM price_history WHERE fetched_at < ?", (now - 90 * 86400,))
+        conn.commit()
+
+        if args.drain:
+            _emit_drain(conn, args.limit, args.json)
+        elif args.json:
+            print(json.dumps(stats, ensure_ascii=False))
+        else:
+            print(f"CHECKED={stats['checked']} HIT={stats['hit']} SAME={stats['same']} NO_MATCH={stats['no_match']} DEFERRED={stats['deferred']} ERR={stats['error']}")
+    finally:
+        release_tick_lock(conn, lock_token)
+        conn.close()
+
+
+def cmd_compare(args):
+    with contextlib.closing(get_db()) as conn:
+        now = int(time.time())
+        prod = resolve_product(conn, args.product)
+        rows = conn.execute("SELECT * FROM channels WHERE product_id = ? ORDER BY id ASC", (prod["id"],)).fetchall()
+        ranked = []
+        for r in rows:
+            min_30d = get_30d_min_cents(conn, r["id"], now)
+            ranked.append((r["last_price_cents"] <= 0, r["last_price_cents"], r, min_30d))
+    ranked.sort(key=lambda x: (x[0], x[1]))
+
+    if args.json:
+        out = {
+            "product": prod["name"], "spec": prod["spec"], "rule": prod["rule"], "status": prod["status"],
+            "channels": [
+                {
+                    "platform": r["platform"],
+                    "track_mode": r["track_mode"],
+                    "currency": (r["currency"] or "CNY").upper(),
+                    "price": fmt_yuan(r["last_price_cents"]) if r["last_price_cents"] else None,
+                    "baseline": fmt_yuan(r["baseline_cents"]) if r["baseline_cents"] else None,
+                    "min_30d": fmt_yuan(m) if m else None,
+                    "stock": r["last_stock"],
+                    "caveats": load_json_list(r["last_caveats"]),
+                    "url": r["target"],
+                }
+                for _, _, r, m in ranked
+            ],
+        }
+        print(json.dumps(out, ensure_ascii=False, indent=2))
+        return
+
+    print(f"=== {prod['name']}（{prod['status']}）===")
+    currencies = {(r["currency"] or "CNY").upper() for _, _, r, _ in ranked if r["last_price_cents"] > 0}
+    single_cur = len(currencies) <= 1
+    for i, (no_price, cents, r, m) in enumerate(ranked, 1):
+        cur = (r["currency"] or "CNY").upper()
+        badge = " [当前最低]" if i == 1 and not no_price and single_cur else ""
+        p_str = fmt_money(cents, cur) if not no_price else (r["last_text"][:30] or "暂无价格")
+        m_str = f" | 30天史低:{fmt_money(m, cur)}" if m else ""
+        cavs = load_json_list(r["last_caveats"])
+        c_str = f" | 门槛:{'/'.join(cavs)}" if cavs else ""
+        print(f"{i}. {r['platform']}({r['track_mode']}){badge} | {p_str}{m_str}{c_str} | {r['target']}")
+
+
+def cmd_list(args):
+    with contextlib.closing(get_db()) as conn:
+        rows = conn.execute("SELECT * FROM products ORDER BY id ASC").fetchall()
+        items = []
+        for p in rows:
+            chs = conn.execute("SELECT platform, track_mode, last_price_cents, currency FROM channels WHERE product_id = ? AND enabled = 1", (p["id"],)).fetchall()
+            priced = [(c["last_price_cents"], (c["currency"] or "CNY").upper()) for c in chs if c["last_price_cents"] > 0]
+            if priced:
+                min_c, min_cur = min(priced, key=lambda x: x[0])
+                min_p = fmt_yuan(min_c)
+            else:
+                min_p, min_cur = "-", "CNY"
+            days_left = max(0, int((p["expires_at"] - time.time()) / 86400))
+            items.append({
+                "id": p["id"], "name": p["name"], "spec": p["spec"], "status": p["status"], "rule": p["rule"],
+                "channels": [c["platform"] for c in chs], "lowest_price": min_p, "currency": min_cur, "days_left": days_left,
+            })
+    if args.json:
+        print(json.dumps(items, ensure_ascii=False, indent=2))
+        return
+    if not items:
+        print("暂无盯价商品。")
+        return
+    for it in items:
+        spec_s = f"({it['spec']})" if it["spec"] else ""
+        sym = CURRENCY_SYMBOLS.get(it["currency"], f"{it['currency']} ") if it["lowest_price"] != "-" else ""
+        print(f"[{it['id']}] {it['name']}{spec_s} | {it['status']} | 渠道:{','.join(it['channels'])} | 最低:{sym}{it['lowest_price']} | 规则:{it['rule']} | 剩余:{it['days_left']}天")
+
+
+def cmd_close(args):
+    with contextlib.closing(get_db()) as conn:
+        prod = resolve_product(conn, args.product)
+        if args.reason == "rm":
+            conn.execute("DELETE FROM products WHERE id = ?", (prod["id"],))
+            status = "REMOVED"
+        elif args.reason == "pause":
+            conn.execute("UPDATE products SET status = 'paused' WHERE id = ?", (prod["id"],))
+            status = "PAUSED"
+        else:
+            conn.execute("UPDATE products SET status = 'bought' WHERE id = ?", (prod["id"],))
+            status = "BOUGHT_ARCHIVED"
+        conn.commit()
+    if args.json:
+        print(json.dumps({"id": prod["id"], "name": prod["name"], "result": status}, ensure_ascii=False))
+    else:
+        print(f"{status} [{prod['id']}] {prod['name']}")
+
+
+def cmd_doctor(args):
+    """小白排障一键体检：检查版本、数据库、网关连通性与上游就绪状态、失败渠道。"""
+    cfg = load_config()
+    with contextlib.closing(get_db()) as conn:
+        active_cnt = conn.execute("SELECT COUNT(*) AS c FROM products WHERE status = 'active'").fetchone()["c"]
+        failing = conn.execute(
+            "SELECT p.id, p.name, c.platform, c.fail_count, c.no_match_count FROM channels c JOIN products p ON c.product_id = p.id "
+            "WHERE p.status = 'active' AND c.enabled = 1 AND (c.fail_count >= 2 OR c.no_match_count >= 3)"
+        ).fetchall()
+
+    gw_base = (cfg.get("gateway_base") or "").strip().rstrip("/")
+    if not gw_base and cfg.get("commerce_endpoint"):
+        parsed = urllib.parse.urlparse(cfg["commerce_endpoint"])
+        if parsed.scheme and parsed.netloc:
+            gw_base = f"{parsed.scheme}://{parsed.netloc}"
+
+    gw_status: dict[str, Any] = {"configured": bool(gw_base), "url": gw_base, "ok": False}
+    if gw_base and not args.offline:
+        try:
+            _, body, _, _, _ = http_fetch(f"{gw_base}/v1/health")
+            gw_status["health"] = json.loads(body)
+            gw_status["ok"] = bool(gw_status["health"].get("ok"))
+            readiness = gw_status["health"].get("readiness") or {}
+            unready = {
+                k: v.get("error")
+                for k, v in readiness.items()
+                if isinstance(v, dict) and v.get("configured") and v.get("ok") is False and v.get("error")
+            }
+            if unready:
+                gw_status["upstream_warnings"] = unready
+        except Exception as exc:
+            gw_status["error"] = str(exc)
+
+    report = {
+        "version": VERSION,
+        "python": sys.version.split()[0],
+        "platform": sys.platform,
+        "schema_version": SCHEMA_VERSION,
+        "active_products": active_cnt,
+        "gateway": gw_status,
+        "unhealthy_channels": [dict(r) for r in failing],
+    }
+    if args.json:
+        print(json.dumps(report, ensure_ascii=False, indent=2))
+        return
+
+    print(f"小豆 · 电商追踪者 v{VERSION} | Python {report['python']} ({report['platform']}) | 活跃盯价: {active_cnt} 个")
+    if gw_status["configured"]:
+        st = "正常" if gw_status["ok"] else ("未联网检查" if args.offline else f"异常({gw_status.get('error', '')})")
+        print(f"公共网关: {gw_base} -> {st}")
+        for prov, msg in (gw_status.get("upstream_warnings") or {}).items():
+            print(f"  上游告警[{prov}]: {msg}")
+    else:
+        print("公共网关: 未配置（当前自动使用直连全网好价模式）")
+    if failing:
+        print("异常渠道:")
+        for r in failing:
+            print(f"  - [{r['id']}] {r['name']} ({r['platform']}): 连续失败={r['fail_count']}, 连续无匹配={r['no_match_count']}")
+    else:
+        print("异常渠道: 无")
+
+
+def cmd_config(args):
+    cfg = load_config()
+    changed = False
+    if args.gateway is not None:
+        base = args.gateway.strip().rstrip("/")
+        ep, feed_tpl = _derive_endpoints_from_gateway(base)
+        cfg["gateway_base"] = base
+        cfg["commerce_endpoint"] = ep
+        cfg["feed_template"] = feed_tpl
+        changed = True
+    for attr, key in (
+        ("endpoint", "commerce_endpoint"), ("key", "commerce_key"),
+        ("method", "commerce_method"), ("price_path", "commerce_price_path"),
+        ("link_path", "commerce_link_path"), ("jina_prefix", "jina_prefix"),
+        ("jina_key", "jina_key"), ("feed_template", "feed_template"),
+    ):
+        val = getattr(args, attr, None)
+        if val is not None:
+            cfg[key] = val
+            changed = True
+    if args.jina_fallback is not None:
+        cfg["jina_fallback"] = args.jina_fallback.lower() == "true"
+        changed = True
+    if changed:
+        save_config(cfg)
+    masked = dict(cfg)
+    for k in ("commerce_key", "jina_key"):
+        if masked.get(k):
+            masked[k] = masked[k][:4] + "****"
+    print(json.dumps(masked, ensure_ascii=False, indent=2))
+
+
+def build_parser() -> argparse.ArgumentParser:
+    p = argparse.ArgumentParser(prog="pradar", description="小豆 · 电商追踪者 v1.0 — 零配置跨平台比价与盯价引擎")
+    sub = p.add_subparsers(dest="cmd", required=True)
+
+    p_chk = sub.add_parser("check", help="即时查价/比价（只读，不建监控）")
+    p_chk.add_argument("query", help="商品名、公开链接或分享文案/淘口令")
+    p_chk.add_argument("--name", default="")
+    p_chk.add_argument("--must", default="", help="必含关键词（逗号分隔）")
+    p_chk.add_argument("--exclude", default="", help="排除关键词（逗号分隔）")
+    p_chk.add_argument("--spec", default="", help="核心规格（如 256G、L码）")
+    p_chk.add_argument("--single-only", action="store_true", help="排除需多件/拍多件才能享受的凑单价")
+    p_chk.add_argument("--json", action="store_true")
+    p_chk.set_defaults(func=cmd_check)
+
+    p_q = sub.add_parser("quick", help="一键盯价：直接传商品名/链接/淘口令与目标价或中文规则")
+    p_q.add_argument("query", help="商品名、公开链接或手机分享文案/淘口令")
+    p_q.add_argument("rule", nargs="?", default="降5%", help="目标价如 250，或 降10% / 史低 / 补货 / 降价")
+    p_q.add_argument("--name", default="")
+    p_q.add_argument("--brand", default="")
+    p_q.add_argument("--model", default="")
+    p_q.add_argument("--spec", default="", help="核心规格（如 256G、黑色、L码）")
+    p_q.add_argument("--must", default="", help="必含关键词（逗号分隔，防串款）")
+    p_q.add_argument("--exclude", default="", help="排除关键词（逗号分隔，防配件/旧款）")
+    p_q.add_argument("--single-only", action="store_true", help="仅关注单件好价，忽略需拍多件")
+    p_q.add_argument("--baseline", type=float, default=0.0, help="手动校准当前到手基准价（元）")
+    p_q.add_argument("--ref-low", type=float, default=0.0, help="参考历史低价（元，用于史低冷启动）")
+    p_q.add_argument("--no-dual", action="store_true", help="关闭单品链接自动附带同款全网好价")
+    p_q.add_argument("--dry-run", action="store_true")
+    p_q.add_argument("--json", action="store_true")
+    p_q.set_defaults(func=cmd_quick)
+
+    p_parse = sub.add_parser("parse", help="解析手机分享文案/淘口令/短链")
+    p_parse.add_argument("text")
+    p_parse.add_argument("--no-expand", action="store_true", help="不追踪短链重定向")
+    p_parse.set_defaults(func=cmd_parse)
+
+    p_st = sub.add_parser("stage", help="缓存选品候选 JSON（最多保留5批）")
+    p_st.add_argument("json_input")
+    p_st.add_argument("--json", action="store_true")
+    p_st.set_defaults(func=cmd_stage)
+
+    p_w = sub.add_parser("watch", help="创建多渠道商品盯价组")
+    p_w.add_argument("--candidate", type=int, default=None)
+    p_w.add_argument("--batch", default="", help="指定候选批次 ID（默认取最新一批）")
+    p_w.add_argument("--share", default="")
+    p_w.add_argument("--channel", action="append", default=[])
+    p_w.add_argument("--adapter", default="", choices=["", "commerce", "web", "feed"])
+    p_w.add_argument("--name", default="")
+    p_w.add_argument("--brand", default="")
+    p_w.add_argument("--model", default="")
+    p_w.add_argument("--sku", default="")
+    p_w.add_argument("--spec", default="")
+    p_w.add_argument("--must", default="")
+    p_w.add_argument("--exclude", default="")
+    p_w.add_argument("--single-only", action="store_true")
+    p_w.add_argument("--rule", default="降5%")
+    p_w.add_argument("--baseline", type=float, default=0.0)
+    p_w.add_argument("--ref-low", type=float, default=0.0)
+    p_w.add_argument("--interval", type=int, default=60)
+    p_w.add_argument("--cooldown", type=int, default=180)
+    p_w.add_argument("--ttl-days", type=int, default=DEFAULT_TTL_DAYS)
+    p_w.add_argument("--dry-run", action="store_true")
+    p_w.add_argument("--json", action="store_true")
+    p_w.set_defaults(func=cmd_watch)
+
+    p_cal = sub.add_parser("calibrate", help="校准已盯商品的当前到手基准价")
+    p_cal.add_argument("product", help="商品 ID 或名称")
+    p_cal.add_argument("price", type=float, help="用户实际看到的当前到手价（元）")
+    p_cal.add_argument("--rule", default="", help="可选：同步修改触发规则")
+    p_cal.add_argument("--json", action="store_true")
+    p_cal.set_defaults(func=cmd_calibrate)
+
+    p_t = sub.add_parser("tick", help="统一巡检入口")
+    p_t.add_argument("--due", action="store_true")
+    p_t.add_argument("--product", default="")
+    p_t.add_argument("--drain", action="store_true")
+    p_t.add_argument("--limit", type=int, default=10)
+    p_t.add_argument("--workers", type=int, default=DEFAULT_WORKERS)
+    p_t.add_argument("--json", action="store_true")
+    p_t.set_defaults(func=cmd_tick)
+
+    p_cmp = sub.add_parser("compare", help="对比同商品各平台现价")
+    p_cmp.add_argument("product")
+    p_cmp.add_argument("--json", action="store_true")
+    p_cmp.set_defaults(func=cmd_compare)
+
+    p_ls = sub.add_parser("list", help="列出所有监控商品")
+    p_ls.add_argument("--json", action="store_true")
+    p_ls.set_defaults(func=cmd_list)
+
+    p_cl = sub.add_parser("close", help="关闭商品监控")
+    p_cl.add_argument("product")
+    p_cl.add_argument("--reason", choices=["bought", "pause", "rm"], default="bought")
+    p_cl.add_argument("--json", action="store_true")
+    p_cl.set_defaults(func=cmd_close)
+
+    p_doc = sub.add_parser("doctor", help="检查运行环境、网关连通性与异常渠道")
+    p_doc.add_argument("--offline", action="store_true", help="跳过网络探测，仅查本地状态")
+    p_doc.add_argument("--json", action="store_true")
+    p_doc.set_defaults(func=cmd_doctor)
+
+    p_cfg = sub.add_parser("config", help="可选高级配置（零配置即可直接使用）")
+    p_cfg.add_argument("--gateway", default=None, help="一键绑定公共网关根地址，如 https://radar.yourdomain.com")
+    p_cfg.add_argument("--endpoint", default=None)
+    p_cfg.add_argument("--key", default=None)
+    p_cfg.add_argument("--method", choices=["GET", "POST"], default=None)
+    p_cfg.add_argument("--price-path", default=None)
+    p_cfg.add_argument("--link-path", default=None)
+    p_cfg.add_argument("--jina-prefix", default=None)
+    p_cfg.add_argument("--jina-key", default=None)
+    p_cfg.add_argument("--jina-fallback", choices=["true", "false"], default=None)
+    p_cfg.add_argument("--feed-template", default=None)
+    p_cfg.set_defaults(func=cmd_config)
+
+    return p
+
+
+def main():
+    args = build_parser().parse_args()
+    args.func(args)
+
+
+if __name__ == "__main__":
+    main()
