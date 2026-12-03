@@ -72,6 +72,23 @@ def start_mock_server(state: MockGatewayState):
                     },
                 )
                 return
+            if self.path.startswith("/v1/search"):
+                self._send_json(
+                    200,
+                    {
+                        "code": 0,
+                        "keyword": "灰色连帽卫衣 薄款",
+                        "cached": False,
+                        "platforms": {
+                            "taobao": [{"platform": "taobao", "title": "灰色连帽卫衣春秋薄款", "brand": "森马", "shop": "森马官方旗舰店", "price": 99.0, "origin_price": 129.0, "currency": "CNY", "caveats": ["需领券"], "sales": "3200", "comments": 0, "good_rate": "", "rating": "4.9", "tags": ["天猫"], "link": "https://uland.taobao.com/item/edetail?id=AAA-1", "resolved_query": "AAA-1"}],
+                            "jd": [{"platform": "jd", "title": "灰色连帽卫衣薄款宽松", "brand": "ICH MODE", "shop": "ICH MODE京东自营专区", "price": 136.8, "origin_price": 159.0, "currency": "CNY", "caveats": [], "sales": "30天销36", "comments": 1000, "good_rate": "98%", "rating": "4.9", "tags": ["京东自营"], "link": "https://jingfen.jd.com/detail/TEST_1.html", "resolved_query": "AAAABBBBCCCCDDDD_TEST1111"}],
+                            "pdd": [{"platform": "pdd", "title": "春秋薄款灰色连帽卫衣", "brand": "斑氏", "shop": "斑氏男装店", "price": 29.9, "origin_price": 42.0, "currency": "CNY", "caveats": ["拼团价"], "sales": "1.5万+", "comments": 0, "good_rate": "", "rating": "描述高/服务高", "tags": ["百亿补贴"], "link": "https://mobile.yangkeduo.com/goods.html?goods_id=75048887378", "resolved_query": "E9_TEST_SIGN_11111111"}],
+                            "smzdm": [],
+                        },
+                        "errors": {},
+                    },
+                )
+                return
             if self.path.startswith("/v1/deals"):
                 deals = state.deals_override if state.deals_override is not None else [
                     {
@@ -548,6 +565,32 @@ class PradarEndToEndTests(unittest.TestCase):
         finally:
             srv.shutdown()
             srv.server_close()
+
+    def test_search_is_read_only_grouped_by_platform_and_zero_disk_writes(self):
+        ro_home = self.home / "ro_search_home"
+        ro_home.mkdir()
+        env = os.environ.copy()
+        env["PRADAR_HOME"] = str(ro_home)
+        env["PRADAR_GATEWAY_BASE"] = self.base_url
+        r_json = subprocess.run(
+            [sys.executable, "-B", str(PRADAR_PATH), "search", "灰色连帽卫衣 薄款", "--json"],
+            capture_output=True, text=True, env=env, check=False,
+        )
+        self.assertEqual(r_json.returncode, 0, r_json.stderr)
+        data = json.loads(r_json.stdout)
+        self.assertTrue(data["ok"])
+        self.assertEqual(len(data["platforms"]["taobao"]), 1)
+        self.assertEqual(len(data["platforms"]["jd"]), 1)
+        self.assertEqual(len(data["platforms"]["pdd"]), 1)
+        r_txt = subprocess.run(
+            [sys.executable, "-B", str(PRADAR_PATH), "search", "灰色连帽卫衣 薄款"],
+            capture_output=True, text=True, env=env, check=False,
+        )
+        self.assertEqual(r_txt.returncode, 0, r_txt.stderr)
+        self.assertIn("### 淘宝 / 天猫", r_txt.stdout)
+        self.assertIn("### 京东", r_txt.stdout)
+        self.assertIn("### 拼多多", r_txt.stdout)
+        self.assertEqual(list(ro_home.iterdir()), [], "search MUST NOT create any files on disk")
 
     def test_golden_real_traffic_fixtures_hit_zero_fp_and_full_parity(self):
         eval_mod_path = ROOT_DIR / "tests" / "eval_fixtures.py"

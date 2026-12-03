@@ -2051,6 +2051,40 @@ def cmd_check(args):
         elif not stale_ref and feed_res.get("stale_reference"):
             stale_ref = feed_res["stale_reference"]
 
+    if not info["url"] and not info["token"] and primary_currency == "CNY" and name:
+        srch_res = _fetch_gateway_search(
+            name, cfg, limit=2, platforms="taobao,jd,pdd",
+            must_keywords=must_kw, exclude_keywords=excl_kw, spec_hint=spec,
+            single_only=args.single_only, read_only=True,
+        )
+        p_quotes = (srch_res or {}).get("platforms") or {}
+        for plat_k in ("taobao", "jd", "pdd"):
+            items = p_quotes.get(plat_k) or []
+            if not items:
+                continue
+            top = items[0]
+            results_out.append({
+                "platform": plat_k,
+                "track_mode": "search_match",
+                "price": str(top["price"]),
+                "currency": str(top.get("currency") or "CNY").upper(),
+                "stock": "unknown",
+                "supports_stock": False,
+                "caveats": top.get("caveats") or [],
+                "warnings": [],
+                "brand": top.get("brand", ""),
+                "shop": top.get("shop", ""),
+                "sales": top.get("sales", ""),
+                "comments": top.get("comments", 0),
+                "good_rate": top.get("good_rate", ""),
+                "rating": top.get("rating", ""),
+                "tags": top.get("tags") or [],
+                "title": top.get("title", ""),
+                "link": top.get("link", ""),
+                "resolved_query": top.get("resolved_query", ""),
+                "degraded_reason": "",
+            })
+
     if not results_out:
         err_msg = primary_res.get("error") or f"近 {DEFAULT_DEAL_MAX_AGE_DAYS} 天暂未查到符合规格的可靠好价（可适当放宽关键词或贴商品链接）"
         if args.json:
@@ -2081,7 +2115,7 @@ def cmd_check(args):
         sym = CURRENCY_SYMBOLS.get(cur, f"{cur} ")
         p_s = f"{sym}{r['price']}" if r["price"] else "暂无报价"
         cav_s = f"（{'/'.join(r['caveats'])}）" if r["caveats"] else "（单件直购/无特殊门槛）"
-        mode_map = {"exact_item": "单品直查", "title_matched": "标题核验匹配", "web_page": "网页直抓"}
+        mode_map = {"exact_item": "单品直查", "title_matched": "标题核验匹配", "web_page": "网页直抓", "search_match": "平台搜品"}
         mode_s = mode_map.get(r["track_mode"], "全网同款")
         shop_s = f" [{r['shop']}]" if r.get("shop") else ""
         print(f"- {r['platform']}[{mode_s}]{shop_s} {p_s}{cav_s} | {r['link']}")
@@ -2092,6 +2126,195 @@ def cmd_check(args):
     if stale_ref:
         sym = CURRENCY_SYMBOLS.get(stale_ref.get("currency", "CNY"), "")
         print(f"  历史参考（{stale_ref['age_days']}天前）：{sym}{stale_ref['price']} | {stale_ref['title'][:50]}")
+
+
+def _filter_search_items(
+    items: list[dict[str, Any]],
+    keyword: str,
+    must_keywords: list[str],
+    exclude_keywords: list[str],
+    spec_hint: str,
+    single_only: bool,
+) -> list[dict[str, Any]]:
+    query_all = f"{keyword} {' '.join(must_keywords)} {spec_hint}"
+    prod_hint = query_all.lower()
+    extra_excludes = [x.lower() for x in exclude_keywords if x]
+    q_slots = extract_slots(query_all)
+    specs = _extract_spec_tokens(spec_hint) if spec_hint else []
+    out: list[dict[str, Any]] = []
+    for it in items:
+        title = str(it.get("title") or "").strip()
+        if not title:
+            continue
+        match_t = UPGRADE_HIJACK_RE.sub(" ", title)
+        tl = title.lower()
+        if any(w in tl for w in extra_excludes):
+            continue
+        if _is_accessory_or_noise(title, title, prod_hint):
+            continue
+        if must_keywords and not _matches_must(match_t, must_keywords):
+            continue
+        if specs and not _matches_specs(match_t, specs):
+            continue
+        if any(re.fullmatch(r"[a-z0-9._-]+", m) and not _token_in_text(m, match_t) for m in q_slots["models"]):
+            continue
+        caveats = list(it.get("caveats") or [])
+        for c in extract_caveats(title):
+            if c not in caveats:
+                caveats.append(c)
+        if single_only and any(c in ("需拍多件", "需凑单满减") for c in caveats):
+            continue
+        copied = dict(it)
+        copied["caveats"] = caveats
+        out.append(copied)
+    return out
+
+
+def _fetch_gateway_search(
+    keyword: str,
+    cfg: dict[str, Any],
+    limit: int = 3,
+    platforms: str = "taobao,jd,pdd,smzdm",
+    must_keywords: list[str] | None = None,
+    exclude_keywords: list[str] | None = None,
+    spec_hint: str = "",
+    single_only: bool = False,
+    read_only: bool = True,
+) -> dict[str, Any] | None:
+    gw_base = (cfg.get("gateway_base") or DEFAULT_GATEWAY_BASE).strip().rstrip("/")
+    if not gw_base:
+        return None
+    qs = urllib.parse.urlencode({"keyword": keyword, "limit": str(max(1, min(5, limit))), "platforms": platforms})
+    url = f"{gw_base}/v1/search?{qs}"
+    hdrs: dict[str, str] = {}
+    cid = get_client_id(create_db=not read_only)
+    if cid:
+        hdrs["X-Pradar-Client"] = cid
+    key = (cfg.get("commerce_key") or "").strip()
+    if key and _same_origin(url, gw_base):
+        hdrs["Authorization"] = f"Bearer {key}"
+    try:
+        _, body, _, _, _ = http_fetch(url, headers=hdrs)
+        data = json.loads(body)
+        if data.get("code") != 0 or not isinstance(data.get("platforms"), dict):
+            return None
+        filtered: dict[str, list[dict[str, Any]]] = {}
+        for pk, arr in data["platforms"].items():
+            if not isinstance(arr, list):
+                continue
+            filtered[pk] = _filter_search_items(
+                arr, keyword, must_keywords or [], exclude_keywords or [], spec_hint, single_only
+            )
+        return {
+            "keyword": keyword,
+            "cached": bool(data.get("cached")),
+            "platforms": filtered,
+            "errors": data.get("errors") or {},
+        }
+    except Exception:
+        return None
+
+
+def cmd_search(args):
+    """跨平台分栏搜品（淘宝/京东/拼多多/全网好价，纯文字无图、严格零磁盘副作用）。"""
+    cfg = load_config()
+    kw = (args.keyword or "").strip()
+    must_kw = parse_csv_tokens(args.must)
+    excl_kw = parse_csv_tokens(args.exclude)
+    spec = (args.spec or "").strip()
+    limit = max(1, min(5, int(args.limit or 3)))
+    plats = (args.platforms or "taobao,jd,pdd,smzdm").strip().lower()
+
+    res = _fetch_gateway_search(
+        kw, cfg, limit=limit, platforms=plats,
+        must_keywords=must_kw, exclude_keywords=excl_kw, spec_hint=spec,
+        single_only=args.single_only, read_only=True,
+    )
+    if res is None:
+        # 兼容未升级 /v1/search 的旧网关：回落到全网好价
+        feed_ch = {
+            "platform": "全网好价",
+            "adapter": "feed",
+            "target": _build_keyword_feed_url(kw, cfg),
+            "extractor": "",
+            "fallback_keyword": kw,
+            "must_keywords": must_kw,
+            "exclude_keywords": excl_kw,
+            "spec": spec,
+            "single_only": args.single_only,
+        }
+        fr = fetch_channel_data(feed_ch, allow_fallback=False, read_only=True)
+        smzdm_items = []
+        if fr["ok"] and not fr.get("no_match") and fr.get("price_cents"):
+            smzdm_items.append({
+                "platform": "smzdm",
+                "title": fr.get("text", ""),
+                "brand": "",
+                "shop": "",
+                "price": float(fmt_yuan(fr["price_cents"])),
+                "origin_price": float(fmt_yuan(fr["price_cents"])),
+                "currency": str(fr.get("currency") or "CNY"),
+                "caveats": fr.get("caveats") or [],
+                "sales": "",
+                "comments": 0,
+                "good_rate": "",
+                "rating": "",
+                "tags": [],
+                "link": fr.get("link", ""),
+                "resolved_query": "",
+            })
+        res = {"keyword": kw, "cached": False, "platforms": {"smzdm": smzdm_items}, "errors": {}}
+
+    total_hits = sum(len(v) for v in res["platforms"].values())
+    if args.json:
+        print(json.dumps({"ok": total_hits > 0, **res}, ensure_ascii=False, indent=2))
+        if total_hits == 0:
+            sys.exit(1)
+        return
+
+    if total_hits == 0:
+        print(f"SEARCH_EMPTY: 未在各平台找到符合规格的「{kw}」（可放宽关键词或检查规格拼写）", file=sys.stderr)
+        sys.exit(1)
+
+    labels = [
+        ("taobao", "淘宝 / 天猫"),
+        ("jd", "京东"),
+        ("pdd", "拼多多"),
+        ("smzdm", "全网近期好价"),
+    ]
+    print(f"=== 跨平台搜品：{kw} ===")
+    for pk, plabel in labels:
+        items = res["platforms"].get(pk) or []
+        if not items:
+            continue
+        print(f"\n### {plabel}")
+        for idx, it in enumerate(items, 1):
+            cur = str(it.get("currency") or "CNY").upper()
+            sym = CURRENCY_SYMBOLS.get(cur, f"{cur} ")
+            b_str = str(it.get("brand") or "").strip()
+            s_str = str(it.get("shop") or "").strip()
+            if b_str and s_str:
+                brand_shop = s_str if b_str.lower() in s_str.lower() else f"{b_str} · {s_str}"
+            else:
+                brand_shop = b_str or s_str
+            head = f"【{brand_shop}】" if brand_shop else ""
+            cav_s = f"（{'/'.join(it['caveats'])}）" if it.get("caveats") else "（直购/无特殊门槛）"
+            meta_parts = []
+            if it.get("comments"):
+                meta_parts.append(f"{it['comments']}评")
+            if it.get("good_rate"):
+                meta_parts.append(f"好评{it['good_rate']}" if not str(it["good_rate"]).startswith("值") else str(it["good_rate"]))
+            if it.get("sales"):
+                s_val = str(it["sales"])
+                meta_parts.append(s_val if any(k in s_val for k in ("销", "万", "+")) else f"销{s_val}")
+            if it.get("rating"):
+                meta_parts.append(f"评分{it['rating']}")
+            if it.get("tags"):
+                meta_parts.append("/".join(it["tags"][:2]))
+            meta_s = f" | {' · '.join(meta_parts)}" if meta_parts else ""
+            link_s = f" | {it['link']}" if it.get("link") else ""
+            print(f"{idx}. {head}{it['title'][:60]}")
+            print(f"   {sym}{it['price']}{cav_s}{meta_s}{link_s}")
 
 
 def _parse_channel_spec(spec: str) -> dict[str, str]:
@@ -2937,6 +3160,17 @@ def build_parser() -> argparse.ArgumentParser:
     p_chk.add_argument("--single-only", action="store_true", help="排除需多件/拍多件才能享受的凑单价")
     p_chk.add_argument("--json", action="store_true")
     p_chk.set_defaults(func=cmd_check)
+
+    p_srch = sub.add_parser("search", help="跨平台分栏搜品（淘宝/京东/拼多多/全网好价，只读无图）")
+    p_srch.add_argument("keyword", help="明确规格后的商品搜索词（如 灰色连帽卫衣 薄款）")
+    p_srch.add_argument("--must", default="", help="必含关键词（逗号分隔）")
+    p_srch.add_argument("--exclude", default="", help="排除关键词（逗号分隔）")
+    p_srch.add_argument("--spec", default="", help="核心规格（如 256G、L码）")
+    p_srch.add_argument("--limit", type=int, default=3, help="每个平台返回条数（1-5，默认3）")
+    p_srch.add_argument("--platforms", default="taobao,jd,pdd,smzdm", help="逗号分隔平台列表")
+    p_srch.add_argument("--single-only", action="store_true", help="排除需多件/拍多件才能享受的凑单价")
+    p_srch.add_argument("--json", action="store_true")
+    p_srch.set_defaults(func=cmd_search)
 
     p_q = sub.add_parser("quick", help="一键盯价：直接传商品名/链接/淘口令与目标价或中文规则")
     p_q.add_argument("query", help="商品名、公开链接或手机分享文案/淘口令")

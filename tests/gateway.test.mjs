@@ -704,3 +704,83 @@ test("PDD official API signs MD5, resolves URL via zs.unit.url.gen -> goods.deta
   assert.equal(hErr.readiness.pdd.ok, false);
   assert.match(hErr.readiness.pdd.error, /备案/);
 });
+
+test("/v1/search fans out across Taobao, JD, PDD, and SMZDM, filters refurbished/cross-model noise, and returns image-free platform-grouped items", async () => {
+  const gw = createGateway(
+    {
+      ZTK_APPKEY: "k",
+      ZTK_SID: "1",
+      ZTK_PID: "mm_1_2_3",
+      ZTK_JD_UNION_ID: "20012345",
+      PDD_CLIENT_ID: "cid",
+      PDD_CLIENT_SECRET: "sec",
+      PDD_PID: "1_2",
+      RATE_LIMIT_PER_MIN: "0",
+    },
+    async (url, opts) => {
+      if (url.includes("api_all.ashx")) {
+        return mockResponse({
+          content: [
+            { tao_id: "AAA-11111111", tao_title: "二手95新灰色连帽卫衣", quanhou_jiage: "39", shop_title: "闲置店", volume: "99" },
+            { tao_id: "AAA-22222222", tao_title: "灰色连帽卫衣春秋薄款宽松男", quanhou_jiage: "89.9", size: "109.9", shop_title: "优衣风格旗舰店", pinpai_name: "优衣风格", volume: "5200", user_type: "1", shop_dsr: "4.9", item_url: "https://uland.taobao.com/item/edetail?id=AAA-22222222" },
+          ],
+        });
+      }
+      if (url.includes("open_jing_union_open_goods_query.ashx")) {
+        return mockResponse({
+          jd_union_open_goods_query_response: {
+            code: "0",
+            result: JSON.stringify({
+              code: 200,
+              data: [
+                { itemId: "AAAABBBBCCCCDDDD_USEDJD99", skuName: "【95成新】灰色连帽卫衣薄款", priceInfo: { price: 59, lowestPrice: 59 }, shopInfo: { shopName: "拍拍二手自营专区" }, owner: "g" },
+                { itemId: "AAAABBBBCCCCDDDD_GOODJD99", skuName: "美式灰色连帽卫衣春秋薄款男", brandName: "ICH MODE", priceInfo: { price: 159, lowestPrice: 139, lowestCouponPrice: 129 }, shopInfo: { shopName: "ICH MODE京东自营专区", shopLevel: 4.9 }, comments: 1200, goodCommentsShare: 98.5, inOrderCount30Days: 80, owner: "g", materialUrl: "jingfen.jd.com/detail/AAAABBBBCCCCDDDD_GOODJD99.html" },
+              ],
+            }),
+          },
+        });
+      }
+      if (url.includes("pinduoduo.com")) {
+        const sp = new URLSearchParams(opts.body);
+        assert.equal(sp.get("type"), "pdd.ddk.goods.search");
+        return mockResponse({
+          goods_search_response: {
+            goods_list: [
+              { goods_sign: "E9_GOOD_HOODIE_SIGN_AABBCC", goods_id: 75048887378, goods_name: "春季薄款灰色连帽卫衣宽松", brand_name: "斑氏", mall_name: "斑氏男装店", min_group_price: 4990, min_normal_price: 6990, sales_tip: "1.5万+", desc_txt: "高", serv_txt: "高", unified_tags: ["百亿补贴", "七天退换"], merchant_type: 3 },
+            ],
+          },
+        });
+      }
+      if (url.includes("api.smzdm.com")) {
+        return mockResponse({
+          error_code: "0",
+          data: {
+            rows: [
+              { article_title: "美特斯邦威 灰色连帽卫衣春秋薄款", article_price: "69元", article_mall: "京东", article_url: "https://www.smzdm.com/p/12345/", article_worthy: "18", article_unworthy: "1", article_comment: "12", article_channel_name: "faxian", publish_date_lt: Math.floor(Date.now() / 1000) - 3600 },
+            ],
+          },
+        });
+      }
+      return mockResponse({}, { status: 404 });
+    }
+  );
+
+  const r = await gw.handle({ url: `/v1/search?keyword=${encodeURIComponent("灰色连帽卫衣 薄款")}&limit=2` });
+  assert.equal(r.status, 200);
+  const body = JSON.parse(r.body);
+  assert.equal(body.code, 0);
+  assert.equal(body.platforms.taobao.length, 1);
+  assert.equal(body.platforms.taobao[0].price, 89.9);
+  assert.equal(body.platforms.taobao[0].shop, "优衣风格旗舰店");
+  assert.equal(body.platforms.jd.length, 1);
+  assert.equal(body.platforms.jd[0].price, 129);
+  assert.equal(body.platforms.jd[0].comments, 1200);
+  assert.equal(body.platforms.jd[0].good_rate, "98.5%");
+  assert.equal(body.platforms.pdd.length, 1);
+  assert.equal(body.platforms.pdd[0].price, 49.9);
+  assert.equal(body.platforms.pdd[0].sales, "1.5万+");
+  assert.equal(body.platforms.smzdm.length, 1);
+  // Zero image URLs in payload
+  assert.equal("image" in body.platforms.taobao[0], false);
+  assert.equal("pict_url" in body.platforms.taobao[0], false);
+});
