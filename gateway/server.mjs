@@ -10,6 +10,7 @@
  *   GET  /feed?keyword=<商品名>       -> 兼容旧版 XML 或 ?format=json
  */
 
+import crypto from "node:crypto";
 import fs from "node:fs";
 import http from "node:http";
 import path from "node:path";
@@ -29,6 +30,7 @@ const DEFAULT_ZTK_TB_URLS = [
 ];
 const DEFAULT_ZTK_TB_ID_URL = "https://api.zhetaoke.com:10001/api/open_gaoyongzhuanlian.ashx";
 const DEFAULT_ZTK_JD_URL = "https://api.zhetaoke.com:10001/api/open_jing_union_open_goods_query.ashx";
+const DEFAULT_PDD_API_URL = "https://gw-api.pinduoduo.com/api/router";
 const DEFAULT_ZTK_DEALS_URL = "https://api.zhetaoke.com:10001/api/api_all.ashx";
 const DEFAULT_SMZDM_API =
   "https://api.smzdm.com/v1/list?keyword={keyword}&type=good_price&category_id=&brand_id=&mall_id=&order=time&limit=20&offset=0";
@@ -37,6 +39,7 @@ const DEFAULT_FEED_UPSTREAMS = [
   "https://rsshub.app/smzdm/keyword/{keyword}",
 ];
 const JD_ALLOWED_HOSTS = ["3.cn", "u.jd.com", "jd.com", "jd.hk", "yiyaojd.com", "jkcsjd.com"];
+const PDD_ALLOWED_HOSTS = ["yangkeduo.com", "pinduoduo.com"];
 const ALLOWED_SMZDM_CHANNELS = new Set(["faxian", "youhui", "haitao", ""]);
 const DEFAULT_CB_COOLDOWN_MS = 300000;
 const MAX_REDIRECT_HOPS = 4;
@@ -281,6 +284,39 @@ function jdStableKey(id) {
   return isJdDynamicItemId(s) ? `jd:${s.split("_").pop()}` : `jd:${s}`;
 }
 
+export function isPddGoodsSign(val) {
+  const s = String(val || "").trim();
+  return /^[A-Za-z0-9_-]{20,80}$/.test(s) && /_[A-Za-z0-9_-]{6,}$/.test(s) && !/^https?:/i.test(s);
+}
+
+export function extractPddGoodsSign(text) {
+  const s = String(text || "").trim();
+  const m = s.match(/[?&]goods_sign=([A-Za-z0-9_-]{16,80})(?:&|$|#)/i);
+  if (m) return m[1];
+  if (isPddGoodsSign(s)) return s;
+  return "";
+}
+
+function pddStableKey(goodsSign, goodsId = "") {
+  const gid = String(goodsId || "").trim();
+  if (/^\d{6,18}$/.test(gid) && gid !== "0") return `pdd:${gid}`;
+  const gs = String(goodsSign || "").trim();
+  if (isPddGoodsSign(gs)) return `pdd:${gs.split("_").pop()}`;
+  return "";
+}
+
+export function signPddParams(params, clientSecret) {
+  const sorted = Object.keys(params)
+    .filter((k) => k !== "sign" && params[k] !== undefined && params[k] !== null)
+    .sort();
+  let raw = String(clientSecret || "");
+  for (const k of sorted) {
+    raw += `${k}${params[k]}`;
+  }
+  raw += String(clientSecret || "");
+  return crypto.createHash("md5").update(raw, "utf8").digest("hex").toUpperCase();
+}
+
 export function extractItemKey(platform, query) {
   const s = String(query || "").trim();
   if (platform === "jd") {
@@ -298,6 +334,7 @@ export function extractItemKey(platform, query) {
     if (mId) return `pdd:${mId[1]}`;
     const mSign = s.match(/[?&]goods_sign=([A-Za-z0-9_-]{10,})(?:&|$)/i);
     if (mSign) return `pdd:${mSign[1]}`;
+    if (isPddGoodsSign(s)) return pddStableKey(s);
     return "";
   }
   if (platform === "douyin") {
@@ -1139,6 +1176,234 @@ async function fetchZhetaokeJd(query, titleHint, env, fetchImpl, cache = null, r
   throw err;
 }
 
+function buildPddPricePayload(item, fallbackLink = "", extra = {}) {
+  const groupFen = Number(item?.min_group_price) || 0;
+  const normalFen = Number(item?.min_normal_price) || 0;
+  let actualFen = groupFen || normalFen;
+  const caveats = [];
+  const nowSec = Math.floor(Date.now() / 1000);
+  const couponEnd = Number(item?.coupon_end_time) || 0;
+  const couponDisc = Number(item?.coupon_discount) || 0;
+  const couponMin = Number(item?.coupon_min_order_amount) || 0;
+  if (
+    item?.has_coupon &&
+    couponDisc > 0 &&
+    (!couponEnd || couponEnd > nowSec) &&
+    actualFen >= couponMin &&
+    actualFen - couponDisc > 0
+  ) {
+    actualFen -= couponDisc;
+    caveats.push("需领券");
+  }
+  const tags = Array.isArray(item?.unified_tags) ? item.unified_tags.map(String) : [];
+  const isSubsidy = tags.some((t) => t.includes("百亿补贴")) || Number(item?.subsidy_goods_type) > 0;
+  if (isSubsidy) {
+    caveats.push("百亿补贴");
+  } else if (groupFen > 0 && normalFen > groupFen) {
+    caveats.push("拼团价");
+  }
+  const actualPrice = actualFen > 0 ? Number((actualFen / 100).toFixed(2)) : 0;
+  const originPrice = Math.max(normalFen, groupFen, actualFen) > 0
+    ? Number((Math.max(normalFen, groupFen, actualFen) / 100).toFixed(2))
+    : actualPrice;
+  if (!actualPrice) {
+    const err = new Error("拼多多多多进宝响应中无有效价格");
+    err.statusCode = 422;
+    err.exact = false;
+    throw err;
+  }
+
+  const goodsSign = String(item?.goods_sign || "").trim();
+  const goodsId = String(item?.goods_id || "").trim();
+  const hasRealGid = /^\d{6,18}$/.test(goodsId) && goodsId !== "0";
+  const link = extra.link
+    || (hasRealGid ? `https://mobile.yangkeduo.com/goods.html?goods_id=${goodsId}` : fallbackLink);
+  const shop = String(item?.mall_name || item?.brand_name || "").trim();
+  const warnings = [...(extra.warnings || [])];
+  if (extra.track_mode === "title_matched") {
+    const shopNote = shop ? `【${shop}】` : "拼多多多多进宝商品库";
+    warnings.push(`拼多多链接已通过标题与规格核验匹配到${shopNote}，若原链接含多规格可能为起步价`);
+  }
+
+  return makePricePayload({
+    item_key: pddStableKey(goodsSign, hasRealGid ? goodsId : ""),
+    resolved_query: isPddGoodsSign(goodsSign) ? goodsSign : "",
+    platform: "pdd",
+    track_mode: extra.track_mode || "exact_item",
+    match_source: extra.match_source || "pdd_goods_sign",
+    actual_price: actualPrice,
+    origin_price: originPrice,
+    currency: "CNY",
+    stock: "unknown",
+    supports_stock: false,
+    title: String(item?.goods_name || "").trim(),
+    shop,
+    link,
+    caveats,
+    warnings,
+  });
+}
+
+async function fetchOfficialPdd(query, titleHint, env, fetchImpl, cache = null, readiness = null) {
+  const clientId = (env.PDD_CLIENT_ID || "").trim();
+  const clientSecret = (env.PDD_CLIENT_SECRET || "").trim();
+  const pid = (env.PDD_PID || "").trim();
+  if (!clientId || !clientSecret || !pid) return null;
+
+  const pddUrl = (env.PDD_API_URL || DEFAULT_PDD_API_URL).trim();
+
+  async function callPddApi(apiType, extraParams = {}) {
+    const params = {
+      type: apiType,
+      client_id: clientId,
+      timestamp: String(Math.floor(Date.now() / 1000)),
+      data_type: "JSON",
+    };
+    for (const [k, v] of Object.entries(extraParams)) {
+      if (v === undefined || v === null || v === "") continue;
+      params[k] = typeof v === "string" ? v : JSON.stringify(v);
+    }
+    params.sign = signPddParams(params, clientSecret);
+    const resp = await fetchImpl(pddUrl, {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/x-www-form-urlencoded;charset=utf-8",
+        "User-Agent": "PriceRadar-Gateway/1.0",
+      },
+      body: new URLSearchParams(params).toString(),
+      signal: AbortSignal.timeout(UPSTREAM_TIMEOUT_MS),
+    });
+    if (!resp.ok) {
+      const msg = `PDD API HTTP ${resp.status}`;
+      if (readiness) readiness.pdd = { ok: false, error: msg, checked_at: Date.now() };
+      const err = new Error(msg);
+      err.statusCode = 502;
+      throw err;
+    }
+    const raw = await resp.json();
+    if (raw?.error_response) {
+      const er = raw.error_response;
+      const subCode = String(er.sub_code || er.error_code || "");
+      const msg = String(er.sub_msg || er.error_msg || `PDD error ${subCode}`).trim();
+      const isAuthErr = ["20001", "60001", "10001", "10019"].includes(subCode)
+        || /非多多客|未传入已经授权备案|client_id|签名|sign/i.test(msg);
+      if (isAuthErr) {
+        if (readiness) readiness.pdd = { ok: false, error: msg, checked_at: Date.now() };
+        const err = new Error(`拼多多上游授权错误: ${msg}`);
+        err.statusCode = 503;
+        err.exact = false;
+        throw err;
+      }
+      // 认证本身正常，仅单次查询失败（如无佣金或非推广链），不污染全局 readiness
+      if (readiness) readiness.pdd = { ok: true, error: "", checked_at: Date.now() };
+      return { _pddError: msg, _subCode: subCode };
+    }
+    if (readiness) readiness.pdd = { ok: true, error: "", checked_at: Date.now() };
+    return raw;
+  }
+
+  async function tryGenShortUrl(goodsSign) {
+    if (!goodsSign) return "";
+    try {
+      const r = await callPddApi("pdd.ddk.goods.promotion.url.generate", {
+        p_id: pid,
+        goods_sign_list: [goodsSign],
+        generate_short_url: "true",
+      });
+      const u0 = r?.goods_promotion_url_generate_response?.goods_promotion_url_list?.[0];
+      return String(u0?.short_url || u0?.mobile_short_url || u0?.url || "").trim();
+    } catch {
+      return "";
+    }
+  }
+
+  const mUrl = String(query || "").match(/https?:\/\/[^\s<>\"'\]）)】)]+/);
+  const rawUrl = mUrl ? mUrl[0] : "";
+  const title = (titleHint || extractTaobaoShareTitle(query) || "").trim();
+  let goodsSign = extractPddGoodsSign(query);
+  let resolvedLink = "";
+  let matchSource = "pdd_goods_sign";
+
+  // 1. 若传入拼多多商品链接或短链（白名单校验），优先通过官方 zs.unit.url.gen 精准换取 goods_sign
+  if (!goodsSign && rawUrl && isAllowedHost(rawUrl, PDD_ALLOWED_HOSTS)) {
+    const zs = await callPddApi("pdd.ddk.goods.zs.unit.url.gen", { pid, source_url: rawUrl });
+    const zData = zs?.goods_zs_unit_generate_response || {};
+    const probeUrls = [zData.multi_group_url, zData.mobile_url, zData.url].filter(Boolean);
+    for (const u of probeUrls) {
+      const gs = extractPddGoodsSign(u);
+      if (gs) {
+        goodsSign = gs;
+        matchSource = "pdd_url_resolve";
+        break;
+      }
+    }
+    resolvedLink = String(zData.short_url || zData.mobile_short_url || zData.multi_group_mobile_short_url || "").trim();
+  }
+
+  // 2. 拥有精准 goods_sign：直查 pdd.ddk.goods.detail（exact_item）
+  if (goodsSign) {
+    const cachedBySign = cache ? cache.get(`price:${pddStableKey(goodsSign)}`) : null;
+    if (cachedBySign) return { ...cachedBySign, cached: true };
+
+    const det = await callPddApi("pdd.ddk.goods.detail", { pid, goods_sign: goodsSign });
+    const item = det?.goods_detail_response?.goods_details?.[0];
+    if (item) {
+      const gid = String(item.goods_id || "").trim();
+      if (!resolvedLink && (!/^\d{6,18}$/.test(gid) || gid === "0")) {
+        resolvedLink = await tryGenShortUrl(goodsSign);
+      }
+      return buildPddPricePayload(item, rawUrl, {
+        track_mode: "exact_item",
+        match_source: matchSource,
+        link: resolvedLink,
+      });
+    }
+  }
+
+  // 3. 兜底：若原链无佣金或仅带分享标题，用与淘宝/京东相同的严格规格核验检索多多进宝（诚实标为 title_matched）
+  if (title) {
+    const queries = buildZtkSearchQueries(title);
+    let bestItem = null;
+    let bestScore = -1;
+    for (const kw of queries) {
+      if (kw.length < 2) continue;
+      const srch = await callPddApi("pdd.ddk.goods.search", { pid, keyword: kw, page: "1", page_size: "10" });
+      const list = Array.isArray(srch?.goods_search_response?.goods_list) ? srch.goods_search_response.goods_list : [];
+      for (const cand of list) {
+        const candTitle = String(cand?.goods_name || "").trim();
+        if (!candTitle) continue;
+        const compat = isTaobaoCandidateCompatible(title, candTitle, String(cand?.mall_name || ""));
+        if (!compat) continue;
+        const sim = titleSimilarity(title, candTitle);
+        const minScore = compat.hasModel ? 0.45 : 0.65;
+        if (sim < minScore) continue;
+        const tags = Array.isArray(cand?.unified_tags) ? cand.unified_tags.map(String) : [];
+        const subBonus = tags.some((t) => t.includes("百亿补贴")) ? 0.12 : 0;
+        const brandBonus = [3, 4, 5].includes(Number(cand?.merchant_type)) ? 0.05 : 0;
+        const total = sim + subBonus + brandBonus;
+        if (total > bestScore) {
+          bestScore = total;
+          bestItem = cand;
+        }
+      }
+      if (bestScore >= 0.85) break;
+    }
+    if (bestItem) {
+      const shortLink = await tryGenShortUrl(String(bestItem.goods_sign || ""));
+      return buildPddPricePayload(bestItem, rawUrl, {
+        track_mode: "title_matched",
+        match_source: "title_search",
+        link: shortLink,
+      });
+    }
+  }
+
+  const err = new Error("拼多多多多进宝未查到该单品（可能无推广佣金或存在规格不匹配）");
+  err.statusCode = 422;
+  err.exact = false;
+  throw err;
+}
+
 function resolveUpstream(env, platform) {
   const p = (platform || "").toUpperCase();
   const url = (env[`UPSTREAM_URL_${p}`] || env.UPSTREAM_URL || "").trim();
@@ -1288,6 +1553,7 @@ export function createGateway(env = process.env, fetchImpl = globalThis.fetch) {
   const readiness = {
     taobao: { ok: null, error: "", checked_at: 0 },
     jd: { ok: null, error: "", checked_at: 0 },
+    pdd: { ok: null, error: "", checked_at: 0 },
     smzdm: { ok: null, error: "", checked_at: 0 },
   };
   const corsOrigin = (env.ALLOWED_ORIGIN || "*").trim();
@@ -1421,7 +1687,8 @@ export function createGateway(env = process.env, fetchImpl = globalThis.fetch) {
       const ztkJdHasKey = Boolean(env.ZTK_APPKEY);
       const ztkJdHasUnionId = Boolean((env.ZTK_JD_UNION_ID || env.JD_UNION_ID || "").trim());
       const ztkJdReady = ztkJdHasKey && ztkJdHasUnionId && readiness.jd.ok !== false;
-      const pdd = Boolean(env.UPSTREAM_URL_PDD || env.UPSTREAM_URL);
+      const pddOfficial = Boolean(env.PDD_CLIENT_ID && env.PDD_CLIENT_SECRET && env.PDD_PID);
+      const pdd = (pddOfficial && readiness.pdd.ok !== false) || Boolean(env.UPSTREAM_URL_PDD || env.UPSTREAM_URL);
       const douyin = Boolean(env.UPSTREAM_URL_DOUYIN || env.UPSTREAM_URL);
       const jdHint = ztkJdHasKey && !ztkJdHasUnionId
         ? "未配置 ZTK_JD_UNION_ID（折淘客京东接口要求 unionId）"
@@ -1430,7 +1697,7 @@ export function createGateway(env = process.env, fetchImpl = globalThis.fetch) {
         ok: true,
         version: VERSION,
         min_client_version: "1.0",
-        upstream_configured: ztkTaobao || ztkJdHasKey || pdd || douyin,
+        upstream_configured: ztkTaobao || ztkJdHasKey || pddOfficial || pdd || douyin,
         zhetaoke: { taobao: ztkTaobao, jd: ztkJdHasKey, jd_union_id_configured: ztkJdHasUnionId },
         providers: {
           taobao: ztkTaobao || Boolean(env.UPSTREAM_URL_TAOBAO),
@@ -1446,6 +1713,7 @@ export function createGateway(env = process.env, fetchImpl = globalThis.fetch) {
             ok: ztkJdHasKey ? (ztkJdHasUnionId ? readiness.jd.ok : false) : false,
             error: jdHint,
           },
+          pdd: { configured: pddOfficial, ok: pddOfficial ? readiness.pdd.ok : false, error: readiness.pdd.error },
           smzdm: { configured: Boolean((env.SMZDM_API_URL || DEFAULT_SMZDM_API).trim()), ...readiness.smzdm },
           breakers: breaker.snapshot(),
         },
@@ -1545,11 +1813,12 @@ export function createGateway(env = process.env, fetchImpl = globalThis.fetch) {
     const priceTtl = Number(env.CACHE_TTL_SEC || DEFAULT_PRICE_TTL_SEC);
     const isPlainNumericTb = platform === "taobao" && /^https?:\/\/(?:item\.taobao|detail\.tmall)\.com\/item\.htm\?id=\d+$/i.test(query);
     const isPlainNumericJd = platform === "jd" && Boolean(extractJdSkuId(query)) && !extractJdItemId(query);
+    const isPlainPdd = platform === "pdd" && !extractPddGoodsSign(query);
     const itemKey = isEncryptedTaobaoId(query) && platform === "taobao"
       ? taobaoStableKey(query)
       : extractItemKey(platform, query);
-    const primaryCacheKey = (isPlainNumericTb || isPlainNumericJd) && titleHint
-      ? `price:${platform}_title:${itemKey}:${normalizeTitleForMatch(titleHint).slice(0, 32)}`
+    const primaryCacheKey = (isPlainNumericTb || isPlainNumericJd || isPlainPdd) && titleHint
+      ? `price:${platform}_title:${itemKey || query.slice(0, 48)}:${normalizeTitleForMatch(titleHint).slice(0, 32)}`
       : (itemKey ? `price:${itemKey}` : `price:raw:${platform}:${query}`);
     const hit = cache.get(primaryCacheKey);
     if (hit) {
@@ -1563,6 +1832,8 @@ export function createGateway(env = process.env, fetchImpl = globalThis.fetch) {
         readiness.taobao = { ok: true, error: "", checked_at: Date.now() };
       } else if (platform === "jd" && env.ZTK_APPKEY) {
         data = await fetchZhetaokeJd(query, titleHint, env, fetchImpl, cache, readiness);
+      } else if (platform === "pdd" && env.PDD_CLIENT_ID && env.PDD_CLIENT_SECRET && env.PDD_PID) {
+        data = await fetchOfficialPdd(query, titleHint, env, fetchImpl, cache, readiness);
       } else {
         const { url: upTpl, key: upKey } = resolveUpstream(env, platform);
         if (!upTpl) {

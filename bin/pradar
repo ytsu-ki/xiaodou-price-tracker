@@ -593,10 +593,15 @@ def normalize_url(url: str) -> str:
         tid = re.sub(r"[^\d]", "", qs["id"][0])
         if tid:
             return f"https://{base}/item.htm?id={tid}"
-    if ("yangkeduo.com" in host or "pinduoduo.com" in host) and "goods_id" in qs:
-        gid = re.sub(r"[^\d]", "", qs["goods_id"][0])
+    if ("yangkeduo.com" in host or "pinduoduo.com" in host) and ("goods_id" in qs or "goods_sign" in qs):
+        gid = re.sub(r"[^\d]", "", qs["goods_id"][0]) if "goods_id" in qs else ""
+        gs = re.sub(r"[^A-Za-z0-9_-]", "", qs["goods_sign"][0]) if "goods_sign" in qs else ""
+        if gid and gs:
+            return f"https://mobile.yangkeduo.com/goods.html?goods_id={gid}&goods_sign={gs}"
         if gid:
             return f"https://mobile.yangkeduo.com/goods.html?goods_id={gid}"
+        if gs:
+            return f"https://mobile.yangkeduo.com/goods.html?goods_sign={gs}"
     if "amazon." in host:
         m = re.search(r"/(?:dp|gp/product)/([A-Z0-9]{10})", parsed.path, re.IGNORECASE)
         if m:

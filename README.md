@@ -16,8 +16,9 @@
 `gateway/server.mjs` 采用 **Node.js 18+ 原生标准库（零 `npm install`）**，可直接部署到 **阿里云函数计算 FC、腾讯云 SCF Web 函数、火山引擎 veFaaS、Docker 或任意轻量云服务器**：
 
 - **淘宝 / 天猫**：原生适配折淘客高佣转链（HTTPS `:10001`），数字链接标题反查带完整规格/噪音核验
-- **京东**：原生适配折淘客京东联盟详版查价（手动逐跳 SSRF 域名白名单安全展开短链 + 过滤过期券 + 按 `jd:<sku_id>` 共享缓存）
-- **拼多多 / 抖音**：预留 `UPSTREAM_URL_PDD` / `UPSTREAM_URL_DOUYIN` 插件位；未配置时诚实返回 `503`，客户端自动降级为全网同款好价
+- **京东**：原生适配京东联盟 HTTPS `:10001` 动态 `itemId + sceneId=1` 查价（手动逐跳 SSRF 域名白名单安全展开短链 + 过滤过期券 + 数字链接严格标题核验）
+- **拼多多**：原生直连拼多多开放平台多多进宝 API（`node:crypto` MD5 签名，通过 `zs.unit.url.gen` + `goods.detail` 实现原链接精准单品查价，过滤过期券并标注百亿补贴/拼团价）
+- **抖音**：预留 `UPSTREAM_URL_DOUYIN` 插件位；未配置时诚实返回 `503`，客户端自动降级为全网同款好价
 - **全网好价 `/v1/deals`**：强制 `type=good_price` 直连什么值得买结构化 JSON，入站过滤文章/过期/售罄单，配熔断器保护 RSS 容灾源
 - **省额度防刷**：按归一化 `platform:item_id` 内存 LRU 缓存 + IP & 匿名 `X-Pradar-Client` 双维限流（反代如 Caddy/Nginx 后部署时开启 `TRUST_PROXY=true`）
 
@@ -35,7 +36,10 @@ node server.mjs
 ZTK_APPKEY=<折淘客 appkey>
 ZTK_SID=<折淘客淘宝授权 ID>         # 与 ZTK_PID 配齐后开启淘宝查价
 ZTK_PID=<淘宝联盟 mm_xxx_xxx_xxx>
-ZTK_JD_UNION_ID=<京东联盟 ID>       # 可选；配齐后开启京东单品查价
+ZTK_JD_UNION_ID=<京东联盟 ID>       # 可选；配齐并授权后开启京东单品查价
+PDD_CLIENT_ID=<多多进宝 client_id>   # 可选；与下方两项配齐后开启拼多多官方直连
+PDD_CLIENT_SECRET=<多多进宝 secret>
+PDD_PID=<多多进宝推广位 pid>
 TRUST_PROXY=true                    # 位于 Caddy/Nginx 等可信反代后时开启
 ```
 

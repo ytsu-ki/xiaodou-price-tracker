@@ -1,7 +1,7 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import fs from "node:fs";
-import { createGateway, isAllowedHost, extractItemKey, extractJdSkuId, parsePriceInfo, extractCaveats } from "../gateway/server.mjs";
+import { createGateway, isAllowedHost, extractItemKey, extractJdSkuId, parsePriceInfo, extractCaveats, signPddParams } from "../gateway/server.mjs";
 
 function mockResponse(body, { status = 200, url = "" } = {}) {
   const text = typeof body === "string" ? body : JSON.stringify(body);
@@ -538,4 +538,126 @@ test("Circuit breaker skips dead RSS fallback mirror on subsequent requests", as
   assert.equal(r2.status, 502);
   // Breaker is open -> dead RSS mirror is skipped immediately (0 additional outbound calls)
   assert.equal(rssHits, 1);
+});
+
+test("PDD official API signs MD5, resolves URL via zs.unit.url.gen -> goods.detail (exact_item), filters expired coupons, supports verified title_matched, and reports auth readiness", async () => {
+  // 1. Deterministic MD5 signature check (secret + sorted kv + secret -> uppercase hex)
+  const sig = signPddParams({ b: "2", a: "1", sign: "ignored" }, "sec");
+  assert.match(sig, /^[0-9A-F]{32}$/);
+  assert.equal(sig, signPddParams({ a: "1", b: "2" }, "sec"));
+
+  // 2. Plain mobile.yangkeduo.com URL -> zs.unit.url.gen -> goods.detail (exact_item) with expired coupon ignored
+  const seenTypes = [];
+  const gw = createGateway(
+    { PDD_CLIENT_ID: "cid_test", PDD_CLIENT_SECRET: "csec_test", PDD_PID: "123_456", RATE_LIMIT_PER_MIN: "0" },
+    async (_url, opts) => {
+      const sp = new URLSearchParams(opts.body);
+      const t = sp.get("type");
+      seenTypes.push(t);
+      assert.equal(sp.get("sign"), signPddParams(Object.fromEntries(sp.entries()), "csec_test"));
+      if (t === "pdd.ddk.goods.zs.unit.url.gen") {
+        if (sp.get("source_url")?.includes("goods_id=999999999")) {
+          return mockResponse({ error_response: { sub_code: "40009", sub_msg: "无佣金商品" } });
+        }
+        return mockResponse({
+          goods_zs_unit_generate_response: {
+            short_url: "https://p.pinduoduo.com/shortOk",
+            multi_group_url: "https://mobile.yangkeduo.com/duo_coupon_landing.html?goods_id=125468105041&goods_sign=E9f2v1w1p8VteCBxwfDBeQ4P_JQqO2FBsvD",
+          },
+        });
+      }
+      if (t === "pdd.ddk.goods.detail") {
+        return mockResponse({
+          goods_detail_response: {
+            goods_details: [{
+              goods_sign: "E9f2v1w1p8VteCBxwfDBeQ4P_JQqO2FBsvD",
+              goods_id: 125468105041,
+              goods_name: "Sony/索尼 WH-1000XM5 头戴式无线降噪耳机",
+              mall_name: "索尼官方旗舰店",
+              min_group_price: 124900,
+              min_normal_price: 219900,
+              has_coupon: true,
+              coupon_discount: 20000,
+              coupon_min_order_amount: 100000,
+              coupon_end_time: 1600000000, // expired -> must NOT subtract!
+              unified_tags: ["百亿补贴·热销榜"],
+            }],
+          },
+        });
+      }
+      if (t === "pdd.ddk.goods.search") {
+        return mockResponse({
+          goods_search_response: {
+            goods_list: [
+              {
+                goods_sign: "E9_WRONG_XM4_GOODS_SIGN_AABBCC",
+                goods_name: "Sony/索尼 WH-1000XM4 降噪耳机",
+                mall_name: "数码店",
+                min_group_price: 89900,
+                min_normal_price: 129900,
+              },
+              {
+                goods_sign: "E9_REAL_XM5_GOODS_SIGN_AABBCC",
+                goods_name: "Sony/索尼 WH-1000XM5 头戴式无线蓝牙降噪耳机",
+                mall_name: "索尼百亿补贴店",
+                min_group_price: 129900,
+                min_normal_price: 199900,
+                has_coupon: true,
+                coupon_discount: 5000,
+                coupon_min_order_amount: 100000,
+                coupon_end_time: Math.floor(Date.now() / 1000) + 86400,
+                unified_tags: ["百亿补贴"],
+                merchant_type: 3,
+              },
+            ],
+          },
+        });
+      }
+      if (t === "pdd.ddk.goods.promotion.url.generate") {
+        return mockResponse({
+          goods_promotion_url_generate_response: {
+            goods_promotion_url_list: [{ short_url: "https://p.pinduoduo.com/xm5Short" }],
+          },
+        });
+      }
+      return mockResponse({});
+    }
+  );
+
+  const rExact = await gw.handle({
+    url: `/v1/price?platform=pdd&query=${encodeURIComponent("https://mobile.yangkeduo.com/goods.html?goods_id=125468105041")}`,
+  });
+  assert.equal(rExact.status, 200);
+  const dExact = JSON.parse(rExact.body).data;
+  assert.equal(dExact.track_mode, "exact_item");
+  assert.equal(dExact.actual_price, 1249); // expired coupon ignored
+  assert.equal(dExact.resolved_query, "E9f2v1w1p8VteCBxwfDBeQ4P_JQqO2FBsvD");
+  assert.equal(dExact.link, "https://p.pinduoduo.com/shortOk");
+  assert.ok(dExact.caveats.includes("百亿补贴"));
+  assert.deepEqual(seenTypes, ["pdd.ddk.goods.zs.unit.url.gen", "pdd.ddk.goods.detail"]);
+
+  // 3. No-commission URL with titleHint falls back to verified title_matched (rejects XM4, applies active coupon on XM5)
+  const rFallback = await gw.handle({
+    url: `/v1/price?platform=pdd&query=${encodeURIComponent("https://mobile.yangkeduo.com/goods.html?goods_id=999999999")}&title=${encodeURIComponent("索尼 WH-1000XM5 头戴式降噪耳机")}`,
+  });
+  assert.equal(rFallback.status, 200);
+  const dFallback = JSON.parse(rFallback.body).data;
+  assert.equal(dFallback.track_mode, "title_matched");
+  assert.equal(dFallback.actual_price, 1249); // 1299 - 50 active coupon
+  assert.ok(dFallback.caveats.includes("需领券"));
+  assert.ok(dFallback.caveats.includes("百亿补贴"));
+  assert.equal(dFallback.link, "https://p.pinduoduo.com/xm5Short");
+  assert.equal(dFallback.warnings.length, 1);
+
+  // 4. Auth/binding error (sub_code 60001) surfaces honestly as 503 and reflects in /v1/health readiness.pdd
+  const gwErr = createGateway(
+    { PDD_CLIENT_ID: "cid", PDD_CLIENT_SECRET: "sec", PDD_PID: "1_2", RATE_LIMIT_PER_MIN: "0" },
+    async () => mockResponse({ error_response: { sub_code: "60001", sub_msg: "未传入已经授权备案过的相关参数" } })
+  );
+  const rErr = await gwErr.handle({ url: "/v1/price?platform=pdd&query=" + encodeURIComponent("https://p.pinduoduo.com/abc") });
+  assert.equal(rErr.status, 503);
+  const hErr = JSON.parse((await gwErr.handle({ url: "/v1/health" })).body);
+  assert.equal(hErr.providers.pdd, false);
+  assert.equal(hErr.readiness.pdd.ok, false);
+  assert.match(hErr.readiness.pdd.error, /备案/);
 });
