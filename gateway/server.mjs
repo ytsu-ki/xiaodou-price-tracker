@@ -23,7 +23,7 @@ const DEFAULT_DEALS_TTL_SEC = 900;
 const DEFAULT_CACHE_MAX = 5000;
 const DEFAULT_IP_RATE_LIMIT = 60;
 const DEFAULT_CLIENT_RATE_LIMIT = 30;
-const UPSTREAM_TIMEOUT_MS = 8000;
+const UPSTREAM_TIMEOUT_MS = 12000;
 const SHORT_URL_TIMEOUT_MS = 6000;
 
 const DEFAULT_ZTK_TB_URLS = [
@@ -1132,7 +1132,7 @@ async function fetchZhetaokeJd(query, titleHint, env, fetchImpl, cache = null, r
     let bestScore = -1;
     for (const kw of queries) {
       if (kw.length < 2) continue;
-      const inner = await callJdApi({ keyword: kw, pageIndex: "1", pageSize: "10" });
+      const inner = await callJdApi({ keyword: kw, pageIndex: "1", pageSize: "20", sortName: "inOrderCount30Days", sort: "desc" });
       const innerCode = inner?.code !== undefined ? Number(inner.code) : 200;
       if (innerCode !== 200 && innerCode !== 0) {
         const upMsg = String(inner?.message || inner?.msg || `JD Union code ${innerCode}`).trim();
@@ -1147,6 +1147,7 @@ async function fetchZhetaokeJd(query, titleHint, env, fetchImpl, cache = null, r
       for (const cand of list) {
         const candTitle = String(cand?.skuName || "").trim();
         if (!candTitle) continue;
+        if (!title.includes("二手") && String(cand?.categoryInfo?.cid1Name || "").includes("二手")) continue;
         const compat = isTaobaoCandidateCompatible(title, candTitle, String(cand?.shopInfo?.shopName || ""));
         if (!compat) continue;
         const sim = titleSimilarity(title, candTitle);
@@ -1756,18 +1757,36 @@ export function createGateway(env = process.env, fetchImpl = globalThis.fetch) {
     const errors = {};
     const tasks = [];
 
-    // 1. 淘宝 / 天猫（折淘客 api_all）
+    // 1. 淘宝 / 天猫（折淘客 api_all，检查 status 并在瞬时抖动或长词搜空时温和重试 1 次）
     if (wantedSet.has("taobao") && env.ZTK_APPKEY) {
       tasks.push((async () => {
         const base = (env.ZTK_DEALS_URL || DEFAULT_ZTK_DEALS_URL).trim();
-        const params = new URLSearchParams({ appkey: env.ZTK_APPKEY.trim(), q: keyword, page: "1", page_size: "12" });
-        const resp = await fetchImpl(`${base}?${params.toString()}`, {
-          headers: { "User-Agent": "PriceRadar-Gateway/1.0" },
-          signal: AbortSignal.timeout(UPSTREAM_TIMEOUT_MS),
-        });
-        if (!resp.ok) throw new Error(`HTTP ${resp.status}`);
-        const raw = await resp.json();
-        const list = Array.isArray(raw?.content) ? raw.content : [];
+        const fetchTbRaw = async (qStr) => {
+          const params = new URLSearchParams({ appkey: env.ZTK_APPKEY.trim(), q: qStr, page: "1", page_size: "12" });
+          const resp = await fetchImpl(`${base}?${params.toString()}`, {
+            headers: { "User-Agent": "PriceRadar-Gateway/1.0" },
+            signal: AbortSignal.timeout(UPSTREAM_TIMEOUT_MS),
+          });
+          if (!resp.ok) throw new Error(`HTTP ${resp.status}`);
+          const raw = await resp.json();
+          if (raw?.status !== undefined && Number(raw.status) !== 200) {
+            throw new Error(String(raw?.content || raw?.msg || `ZTK status ${raw.status}`));
+          }
+          return Array.isArray(raw?.content) ? raw.content : [];
+        };
+        let list = [];
+        try {
+          list = await fetchTbRaw(keyword);
+        } catch (firstErr) {
+          await new Promise((r) => setTimeout(r, 350));
+          list = await fetchTbRaw(keyword).catch(() => { throw firstErr; });
+        }
+        if (list.length === 0) {
+          const altQueries = buildZtkSearchQueries(keyword).filter((q) => q && q !== keyword);
+          if (altQueries.length > 0) {
+            list = await fetchTbRaw(altQueries[0]).catch(() => []);
+          }
+        }
         const items = [];
         for (const it of list) {
           const title = stripHtml(String(it?.tao_title || it?.jianjie || it?.title || "").replace(/&apos;/gi, "'"));
@@ -1812,66 +1831,83 @@ export function createGateway(env = process.env, fetchImpl = globalThis.fetch) {
       }));
     }
 
-    // 2. 京东（折淘客京东联盟 HTTPS :10001）
+    // 2. 京东（折淘客京东联盟 HTTPS :10001；按 30 天销量倒序避免默认页被拍拍二手刷屏，并按 spuid 去重）
     if (wantedSet.has("jd") && env.ZTK_APPKEY && (env.ZTK_JD_UNION_ID || env.JD_UNION_ID)) {
       tasks.push((async () => {
+        // 与淘宝微错峰，避免同毫秒同 appkey 命中折淘客瞬时流控
+        if (wantedSet.has("taobao")) await new Promise((r) => setTimeout(r, 150));
         const jdBase = (env.ZTK_JD_URL || DEFAULT_ZTK_JD_URL).trim();
         const unionId = (env.ZTK_JD_UNION_ID || env.JD_UNION_ID || "").trim();
-        const params = new URLSearchParams({
-          appkey: env.ZTK_APPKEY.trim(),
-          unionId,
-          keyword,
-          pageIndex: "1",
-          pageSize: "12",
-        });
-        const resp = await fetchImpl(`${jdBase}?${params.toString()}`, {
-          headers: { "User-Agent": "PriceRadar-Gateway/1.0" },
-          signal: AbortSignal.timeout(UPSTREAM_TIMEOUT_MS),
-        });
-        if (!resp.ok) throw new Error(`HTTP ${resp.status}`);
-        const raw = await resp.json();
-        if (raw?.status !== undefined && Number(raw.status) !== 200 && !raw?.jd_union_open_goods_query_responce && !raw?.jd_union_open_goods_query_response) {
-          throw new Error(String(raw?.content || raw?.msg || `status ${raw.status}`));
-        }
-        const respBox = raw?.jd_union_open_goods_query_responce || raw?.jd_union_open_goods_query_response || raw;
-        const wrapped = respBox?.queryResult ?? respBox?.result;
-        const inner = typeof wrapped === "string" ? JSON.parse(wrapped) : (wrapped && typeof wrapped === "object" ? wrapped : raw);
-        if (inner?.code !== undefined && Number(inner.code) !== 200 && Number(inner.code) !== 0) {
-          throw new Error(String(inner?.message || inner?.msg || `code ${inner.code}`));
-        }
-        const list = extractJdList(inner);
-        const items = [];
-        for (const it of list) {
-          const title = String(it?.skuName || "").trim();
-          const rawShop = String(it?.shopInfo?.shopName || "").trim();
-          if (!isSearchCandidateAcceptable(keyword, title, rawShop)) continue;
-          let payload;
-          try {
-            payload = buildJdPricePayload(it, String(it?.itemId || ""), { track_mode: "exact_item", match_source: "jd_search" });
-          } catch {
-            continue;
-          }
-          const rawBrand = String(it?.brandName || "").trim();
-          const brand = rawBrand && rawBrand !== "未知" && rawBrand !== "-1" ? rawBrand : "";
-          const goodShare = Number(it?.goodCommentsShare);
-          const tags = it?.owner === "g" ? ["京东自营"] : [];
-          items.push({
-            platform: "jd",
-            title: payload.title,
-            brand,
-            shop: payload.shop,
-            price: payload.actual_price,
-            origin_price: payload.origin_price,
-            currency: "CNY",
-            caveats: payload.caveats,
-            sales: it?.inOrderCount30Days ? `30天销${it.inOrderCount30Days}` : "",
-            comments: toNonNegInt(it?.comments),
-            good_rate: Number.isFinite(goodShare) && goodShare > 0 ? `${goodShare}%` : "",
-            rating: String(it?.shopInfo?.shopLevel || "").trim(),
-            tags,
-            link: payload.link,
-            resolved_query: payload.resolved_query,
+        const fetchJdList = async (extra) => {
+          const params = new URLSearchParams({
+            appkey: env.ZTK_APPKEY.trim(),
+            unionId,
+            keyword,
+            pageIndex: "1",
+            pageSize: "20",
+            ...extra,
           });
+          const resp = await fetchImpl(`${jdBase}?${params.toString()}`, {
+            headers: { "User-Agent": "PriceRadar-Gateway/1.0" },
+            signal: AbortSignal.timeout(UPSTREAM_TIMEOUT_MS),
+          });
+          if (!resp.ok) throw new Error(`HTTP ${resp.status}`);
+          const raw = await resp.json();
+          if (raw?.status !== undefined && Number(raw.status) !== 200 && !raw?.jd_union_open_goods_query_responce && !raw?.jd_union_open_goods_query_response) {
+            throw new Error(String(raw?.content || raw?.msg || `status ${raw.status}`));
+          }
+          const respBox = raw?.jd_union_open_goods_query_responce || raw?.jd_union_open_goods_query_response || raw;
+          const wrapped = respBox?.queryResult ?? respBox?.result;
+          const inner = typeof wrapped === "string" ? JSON.parse(wrapped) : (wrapped && typeof wrapped === "object" ? wrapped : raw);
+          if (inner?.code !== undefined && Number(inner.code) !== 200 && Number(inner.code) !== 0) {
+            throw new Error(String(inner?.message || inner?.msg || `code ${inner.code}`));
+          }
+          return extractJdList(inner);
+        };
+        const parseJdCandidates = (rawList) => {
+          const out = [];
+          const seenSpu = new Set();
+          for (const it of rawList) {
+            const title = String(it?.skuName || "").trim();
+            const rawShop = String(it?.shopInfo?.shopName || "").trim();
+            if (!keyword.includes("二手") && String(it?.categoryInfo?.cid1Name || "").includes("二手")) continue;
+            if (!isSearchCandidateAcceptable(keyword, title, rawShop)) continue;
+            let payload;
+            try {
+              payload = buildJdPricePayload(it, String(it?.itemId || ""), { track_mode: "exact_item", match_source: "jd_search" });
+            } catch {
+              continue;
+            }
+            const dedupKey = it?.spuid ? `spu:${it.spuid}` : `${payload.shop}:${payload.actual_price}:${payload.title.slice(0, 14)}`;
+            if (seenSpu.has(dedupKey)) continue;
+            seenSpu.add(dedupKey);
+            const rawBrand = String(it?.brandName || "").trim();
+            const brand = rawBrand && rawBrand !== "未知" && rawBrand !== "-1" ? rawBrand : "";
+            const goodShare = Number(it?.goodCommentsShare);
+            const tags = it?.owner === "g" ? ["京东自营"] : [];
+            out.push({
+              platform: "jd",
+              title: payload.title,
+              brand,
+              shop: payload.shop,
+              price: payload.actual_price,
+              origin_price: payload.origin_price,
+              currency: "CNY",
+              caveats: payload.caveats,
+              sales: it?.inOrderCount30Days ? `30天销${it.inOrderCount30Days}` : "",
+              comments: toNonNegInt(it?.comments),
+              good_rate: Number.isFinite(goodShare) && goodShare > 0 ? `${goodShare}%` : "",
+              rating: String(it?.shopInfo?.shopLevel || "").trim(),
+              tags,
+              link: payload.link,
+              resolved_query: payload.resolved_query,
+            });
+          }
+          return out;
+        };
+        let items = parseJdCandidates(await fetchJdList({ sortName: "inOrderCount30Days", sort: "desc" }));
+        if (items.length === 0) {
+          items = parseJdCandidates(await fetchJdList({}).catch(() => []));
         }
         items.sort((a, b) => ((b.tags.includes("京东自营") ? 1 : 0) - (a.tags.includes("京东自营") ? 1 : 0)) || (b.comments - a.comments));
         platforms.jd = items.slice(0, limit);
@@ -2134,7 +2170,11 @@ export function createGateway(env = process.env, fetchImpl = globalThis.fetch) {
         cached = false;
         result = await searchPlatforms(keyword, limit, wantedSet);
         const total = Object.values(result.platforms).reduce((acc, arr) => acc + (arr?.length || 0), 0);
-        cache.set(cacheKey, result, total > 0 ? searchTtl : Math.min(searchTtl, 180));
+        const hasErrors = Object.keys(result.errors || {}).length > 0;
+        // 含上游报错的残缺结果绝不缓存，避免单次超时/抖动锁死 15 分钟
+        if (!hasErrors) {
+          cache.set(cacheKey, result, total > 0 ? searchTtl : Math.min(searchTtl, 120));
+        }
       }
       return jsonOut(
         200,

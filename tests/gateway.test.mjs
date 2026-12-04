@@ -727,14 +727,18 @@ test("/v1/search fans out across Taobao, JD, PDD, and SMZDM, filters refurbished
         });
       }
       if (url.includes("open_jing_union_open_goods_query.ashx")) {
+        const sp = new URL(url).searchParams;
+        assert.equal(sp.get("sortName"), "inOrderCount30Days");
+        assert.equal(sp.get("sort"), "desc");
         return mockResponse({
           jd_union_open_goods_query_response: {
             code: "0",
             result: JSON.stringify({
               code: 200,
               data: [
-                { itemId: "AAAABBBBCCCCDDDD_USEDJD99", skuName: "【95成新】灰色连帽卫衣薄款", priceInfo: { price: 59, lowestPrice: 59 }, shopInfo: { shopName: "拍拍二手自营专区" }, owner: "g" },
-                { itemId: "AAAABBBBCCCCDDDD_GOODJD99", skuName: "美式灰色连帽卫衣春秋薄款男", brandName: "ICH MODE", priceInfo: { price: 159, lowestPrice: 139, lowestCouponPrice: 129 }, shopInfo: { shopName: "ICH MODE京东自营专区", shopLevel: 4.9 }, comments: 1200, goodCommentsShare: 98.5, inOrderCount30Days: 80, owner: "g", materialUrl: "jingfen.jd.com/detail/AAAABBBBCCCCDDDD_GOODJD99.html" },
+                { itemId: "AAAABBBBCCCCDDDD_USEDJD99", skuName: "【95成新】灰色连帽卫衣薄款", categoryInfo: { cid1Name: "二手商品" }, priceInfo: { price: 59, lowestPrice: 59 }, shopInfo: { shopName: "拍拍二手自营专区" }, owner: "g" },
+                { spuid: 88801, itemId: "AAAABBBBCCCCDDDD_GOODJD99", skuName: "美式灰色连帽卫衣春秋薄款男 灰色L", brandName: "ICH MODE", priceInfo: { price: 159, lowestPrice: 139, lowestCouponPrice: 129 }, shopInfo: { shopName: "ICH MODE京东自营专区", shopLevel: 4.9 }, comments: 1200, goodCommentsShare: 98.5, inOrderCount30Days: 80, owner: "g", materialUrl: "jingfen.jd.com/detail/AAAABBBBCCCCDDDD_GOODJD99.html" },
+                { spuid: 88801, itemId: "AAAABBBBCCCCDDDD_GOODJD98", skuName: "美式灰色连帽卫衣春秋薄款男 灰色XL", brandName: "ICH MODE", priceInfo: { price: 159, lowestPrice: 139, lowestCouponPrice: 129 }, shopInfo: { shopName: "ICH MODE京东自营专区", shopLevel: 4.9 }, comments: 1200, goodCommentsShare: 98.5, inOrderCount30Days: 80, owner: "g", materialUrl: "jingfen.jd.com/detail/AAAABBBBCCCCDDDD_GOODJD98.html" },
               ],
             }),
           },
