@@ -592,6 +592,59 @@ class PradarEndToEndTests(unittest.TestCase):
         self.assertIn("### 拼多多", r_txt.stdout)
         self.assertEqual(list(ro_home.iterdir()), [], "search MUST NOT create any files on disk")
 
+        # commerce_key must NOT crash _fetch_gateway_search (regression for _same_origin NameError)
+        env_key = {**env, "PRADAR_COMMERCE_KEY": "demo_token"}
+        r_key = subprocess.run(
+            [sys.executable, "-B", str(PRADAR_PATH), "search", "灰色连帽卫衣 薄款", "--spec", "L码", "--json"],
+            capture_output=True, text=True, env=env_key, check=False,
+        )
+        self.assertEqual(r_key.returncode, 0, r_key.stderr)
+        self.assertEqual(len(json.loads(r_key.stdout)["platforms"]["taobao"]), 1)
+
+    def test_search_filter_uland_url_preservation_and_staged_resolved_query(self):
+        mod = load_pradar_module(self.home)
+        # 1. uland.taobao.com encrypted open_iid URL must NEVER be corrupted to random digits
+        uland = "https://uland.taobao.com/item/edetail?id=7gamRaVc4t53O8o3nJfQ6sgUV-YRGY39sjKKZjb3dTRB"
+        self.assertEqual(mod.normalize_url(uland), uland)
+        self.assertEqual(
+            mod.normalize_url("https://item.taobao.com/item.htm?id=745612345678&spm=a"),
+            "https://item.taobao.com/item.htm?id=745612345678",
+        )
+
+        # 2. single_only filters 需多件; 奶蛙抱枕60cm & 1000以内 don't create bogus models; inner-pot accessory rejected
+        items = [
+            {"title": "拍2件 趴款奶蛙抱枕", "price": 19.9, "caveats": ["需多件"]},
+            {"title": "趴款奶蛙抱枕 毛绒公仔", "price": 23.77, "caveats": []},
+        ]
+        got = mod._filter_search_items(items, "奶蛙抱枕60cm", [], [], "", single_only=True)
+        self.assertEqual(len(got), 1)
+        self.assertEqual(got[0]["price"], 23.77)
+
+        hp = mod._filter_search_items([{"title": "索尼头戴式降噪耳机", "price": 899, "caveats": []}], "1000以内 降噪耳机", [], [], "", False)
+        self.assertEqual(len(hp), 1)
+
+        pot = mod._filter_search_items(
+            [
+                {"title": "超莲适用于先科三角牌电饭煲4L内胆不粘锅", "price": 36.8, "caveats": []},
+                {"title": "九阳家用电饭煲4升", "price": 158.99, "caveats": []},
+            ],
+            "电饭煲4L", [], [], "4L", False,
+        )
+        self.assertEqual([x["price"] for x in pot], [158.99])
+
+        # 3. stage + watch --candidate with raw resolved_query preserves commerce adapter
+        st = self.run_cli(
+            "stage",
+            json.dumps([{"name": "索尼 WH-1000XM5", "url": "7gamRaVc4t53O8o3nJfQ6sgUV-YRGY39sjKKZjb3dTRB"}]),
+            "--json",
+        )
+        self.assertEqual(st.returncode, 0, st.stderr)
+        w = self.run_cli("watch", "--candidate", "1", "--rule", "250", "--dry-run", "--json")
+        self.assertEqual(w.returncode, 0, w.stderr)
+        w_out = json.loads(w.stdout)
+        self.assertEqual(w_out["channels"][0]["adapter"], "commerce")
+        self.assertEqual(w_out["channels"][0]["platform"], "taobao")
+
     def test_golden_real_traffic_fixtures_hit_zero_fp_and_full_parity(self):
         eval_mod_path = ROOT_DIR / "tests" / "eval_fixtures.py"
         loader = importlib.machinery.SourceFileLoader("eval_fixtures_mod", str(eval_mod_path))

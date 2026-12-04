@@ -788,8 +788,147 @@ test("/v1/search fans out across Taobao, JD, PDD, and SMZDM, filters refurbished
   assert.equal("image" in body.platforms.taobao[0], false);
   assert.equal("pict_url" in body.platforms.taobao[0], false);
 
-  // Relaxed search query generation: drops soft modifiers like 60cm/趴姿 while ALWAYS preserving hard models/storage
+  // Relaxed search query generation: drops soft modifiers like 60cm/趴姿/L码/budgets while ALWAYS preserving brands, hard models, and core nouns
   assert.deepEqual(buildRelaxedSearchQueries("趴姿 60cm 奶蛙抱枕"), ["趴姿 60cm 奶蛙抱枕", "奶蛙抱枕"]);
+  assert.deepEqual(buildRelaxedSearchQueries("奶蛙抱枕60cm"), ["奶蛙抱枕60cm", "奶蛙抱枕"]);
+  assert.deepEqual(buildRelaxedSearchQueries("灰色连帽卫衣 薄款 L码"), ["灰色连帽卫衣 薄款 L码", "灰色连帽卫衣"]);
+  assert.deepEqual(buildRelaxedSearchQueries("1000以内 降噪耳机"), ["1000以内 降噪耳机", "降噪耳机"]);
+  assert.deepEqual(buildRelaxedSearchQueries("大疆 Pocket 3 全能套装"), ["大疆 Pocket 3 全能套装", "大疆 Pocket 3"]);
+  assert.deepEqual(buildRelaxedSearchQueries("苹果 蓝牙耳机"), ["苹果 蓝牙耳机"]);
+  assert.deepEqual(buildRelaxedSearchQueries("优衣库 灰色 卫衣"), ["优衣库 灰色 卫衣", "优衣库 卫衣"]);
+  assert.deepEqual(buildRelaxedSearchQueries("显示器27寸"), ["显示器27寸", "显示器 27寸"]);
   const ssdQ = buildRelaxedSearchQueries("致态 TiPlus7100 2TB 固态硬盘");
   assert.ok(ssdQ.every((q) => q.includes("TiPlus7100") && q.includes("2TB")));
+});
+
+test("/v1/search guards brand/noun/spaced-model/inner-pot, relaxes after filtering noise, sets no-store on error, and uland link resolves exact_item without 422 readiness poison", async () => {
+  let tbQueries = [];
+  const gw = createGateway(
+    {
+      ZTK_APPKEY: "k",
+      ZTK_SID: "1",
+      ZTK_PID: "mm_1_2_3",
+      ZTK_JD_UNION_ID: "20012345",
+      PDD_CLIENT_ID: "cid",
+      PDD_CLIENT_SECRET: "sec",
+      PDD_PID: "1_2",
+      RATE_LIMIT_PER_MIN: "0",
+    },
+    async (url, opts) => {
+      if (url.includes("open_gaoyongzhuanlian.ashx")) {
+        const sp = new URL(url).searchParams;
+        if (sp.get("num_iid") === "7gamRaVc4t53O8o3nJfQ6sgUV-YRGY39sjKKZjb3dTRB") {
+          return mockResponse({
+            status: 200,
+            content: [{ tao_id: "7gamRaVc4t53O8o3nJfQ6sgUV-YRGY39sjKKZjb3dTRB", tao_title: "趴款奶蛙抱枕", quanhou_jiage: "23.77", size: "25.00" }],
+          });
+        }
+        return mockResponse({ status: 301, content: "no commission" });
+      }
+      if (url.includes("api_all.ashx")) {
+        const q = new URL(url).searchParams.get("q") || "";
+        tbQueries.push(q);
+        if (q === "大疆 Pocket 3 全能套装") {
+          // Only accessory returned on query 0 -> Taobao MUST relax to query 1 ("大疆 Pocket 3")!
+          return mockResponse({
+            status: 200,
+            content: [{ tao_id: "AAA-ACC11111", tao_title: "大疆 Pocket 3 兔笼拓展框配件", quanhou_jiage: "49" }],
+          });
+        }
+        if (q === "大疆 Pocket 3") {
+          return mockResponse({
+            status: 200,
+            content: [{ tao_id: "AAA-PK311111", tao_title: "大疆 Osmo Pocket 3 一英寸口袋云台相机", quanhou_jiage: "2039.15", pinpai_name: "大疆" }],
+          });
+        }
+        if (q.includes("电饭煲")) {
+          return mockResponse({
+            status: 200,
+            content: [
+              { tao_id: "AAA-POT11111", tao_title: "超莲适用于先科三角牌电饭煲4L/5L升内胆不粘锅", quanhou_jiage: "36.8" },
+              { tao_id: "AAA-CKR11111", tao_title: "九阳智能预约电饭煲4升家用电饭锅", quanhou_jiage: "159" },
+            ],
+          });
+        }
+        if (q.includes("罗技")) {
+          return mockResponse({
+            status: 200,
+            content: [
+              { tao_id: "AAA-M4000001", tao_title: "罗技 MX Master4 无线鼠标 Master3s升级版", quanhou_jiage: "593" },
+              { tao_id: "AAA-M0000001", tao_title: "罗技 静音 无线蓝牙鼠标 石墨黑", quanhou_jiage: "499" },
+              { tao_id: "AAA-M3S00001", tao_title: "罗技大师系列MX Master3S无线蓝牙鼠标", quanhou_jiage: "440.64" },
+            ],
+          });
+        }
+        if (q.includes("灰色连帽卫衣")) {
+          return mockResponse({
+            status: 200,
+            content: [
+              { tao_id: "AAA-BSB00001", tao_title: "日本直邮Rawlings棒球服针织 L码", quanhou_jiage: "964" },
+              { tao_id: "AAA-SM000001", tao_title: "灰色连帽卫衣春秋薄款 S码", quanhou_jiage: "69" },
+              { tao_id: "AAA-OK000001", tao_title: "班尼路灰色连帽卫衣春秋薄款", quanhou_jiage: "79.9" },
+            ],
+          });
+        }
+        if (q.includes("苹果")) {
+          return mockResponse({
+            status: 200,
+            content: [
+              { tao_id: "AAA-OPP00001", tao_title: "OPPO Enco Free4 真无线蓝牙耳机 兼容苹果华为手机", shop_title: "OPPO官方旗舰店", pinpai_name: "OPPO", quanhou_jiage: "399" },
+              { tao_id: "AAA-KTC00001", tao_title: "天语真无线蓝牙耳机 苹果华为通用", shop_title: "京喜自营官方店", pinpai_name: "天语（K-Touch）", quanhou_jiage: "13.6" },
+            ],
+          });
+        }
+        return mockResponse({ status: 200, content: [] });
+      }
+      if (url.includes("open_jing_union_open_goods_query.ashx")) {
+        return mockResponse({ status: 502 }, { status: 502 });
+      }
+      return mockResponse({});
+    }
+  );
+
+  // 1. Taobao relaxes after query 0 returns only rejected accessory
+  const rPkt = JSON.parse((await gw.handle({ url: `/v1/search?platforms=taobao&keyword=${encodeURIComponent("大疆 Pocket 3 全能套装")}` })).body);
+  assert.equal(rPkt.platforms.taobao.length, 1);
+  assert.equal(rPkt.platforms.taobao[0].price, 2039.15);
+  assert.deepEqual(tbQueries.slice(0, 2), ["大疆 Pocket 3 全能套装", "大疆 Pocket 3"]);
+
+  // 2. Inner-pot accessory with 适用于...电饭煲...内胆 rejected; 4升 matches 4L
+  const rCook = JSON.parse((await gw.handle({ url: `/v1/search?platforms=taobao&keyword=${encodeURIComponent("电饭煲4L")}` })).body);
+  assert.equal(rCook.platforms.taobao.length, 1);
+  assert.equal(rCook.platforms.taobao[0].price, 159);
+
+  // 3. Spaced model "罗技 MX Master 3S" blocks Master4 upgrade-hijack & generic mouse, accepts Master3S
+  const rMouse = JSON.parse((await gw.handle({ url: `/v1/search?platforms=taobao&keyword=${encodeURIComponent("罗技 MX Master 3S")}` })).body);
+  assert.equal(rMouse.platforms.taobao.length, 1);
+  assert.equal(rMouse.platforms.taobao[0].price, 440.64);
+
+  // 4. Core noun guard blocks 棒球服 & conflicting S码, allows multi-size hoodie without L码 in title
+  const rHood = JSON.parse((await gw.handle({ url: `/v1/search?platforms=taobao&keyword=${encodeURIComponent("灰色连帽卫衣 薄款 L码")}` })).body);
+  assert.equal(rHood.platforms.taobao.length, 1);
+  assert.equal(rHood.platforms.taobao[0].price, 79.9);
+
+  // 5. Brand guard blocks OPPO when user searches 苹果 蓝牙耳机
+  const rApple = JSON.parse((await gw.handle({ url: `/v1/search?platforms=taobao&keyword=${encodeURIComponent("苹果 蓝牙耳机")}` })).body);
+  assert.equal(rApple.platforms.taobao.length, 0);
+
+  // 6. Partial error sets Cache-Control: no-store
+  const rErrSearch = await gw.handle({ url: `/v1/search?platforms=jd&keyword=${encodeURIComponent("测试")}` });
+  assert.equal(rErrSearch.headers["Cache-Control"], "no-store");
+
+  // 7. uland.taobao.com/item/edetail?id=<encrypted> resolves exact_item directly; 422 does not poison readiness.taobao
+  const rUland = await gw.handle({
+    url: `/v1/price?platform=taobao&query=${encodeURIComponent("https://uland.taobao.com/item/edetail?id=7gamRaVc4t53O8o3nJfQ6sgUV-YRGY39sjKKZjb3dTRB")}`,
+  });
+  assert.equal(rUland.status, 200);
+  assert.equal(JSON.parse(rUland.body).data.track_mode, "exact_item");
+  assert.equal(JSON.parse(rUland.body).data.actual_price, 23.77);
+
+  const r422 = await gw.handle({
+    url: `/v1/price?platform=taobao&query=${encodeURIComponent("https://item.taobao.com/item.htm?id=111222333")}`,
+  });
+  assert.equal(r422.status, 422);
+  const h = JSON.parse((await gw.handle({ url: "/v1/health" })).body);
+  assert.equal(h.readiness.taobao.ok, true);
 });

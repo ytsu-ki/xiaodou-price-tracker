@@ -129,7 +129,7 @@ TRUST_PROXY=true
 
 ## 运行测试
 
-仓库包含 14 项 Node 测试与 13 项 Python 测试，其中涵盖 30 组真实抓包黄金评测集。测试全程离线运行，不消耗线上额度：
+仓库包含 15 项 Node 测试与 14 项 Python 测试，其中涵盖 30 组真实抓包黄金评测集。测试全程离线运行，不消耗线上额度：
 
 ```bash
 python3 -B -m unittest discover -s tests -v
