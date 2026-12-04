@@ -113,6 +113,7 @@ ACCESSORY_WORDS = (
     "存储卡", "内存卡", "扩容", "风嘴", "包装盒", "只有包装", "手柄", "便携屏", "便携显示器",
     "副屏", "投影仪", "投影机", "游戏盒装", "卡带", "底盘", "转盘", "镜头",
     "自拍杆", "云台保护罩", "防滑贴", "鼠标垫", "键帽", "轴体", "笔尖", "笔套", "密封圈",
+    "兔笼", "拓展框", "保护框", "遮光罩", "镜头盖", "挂绳", "快拆",
 )
 # 上下文敏感配件/耗材词（如官方整机标题含“沙砾色表带智能手表”“有钛内胆电饭煲”“自动洗拖布扫地机器人”时放行，单独售卖耗材时拦截）
 CONTEXT_ACCESSORY_RULES = (
@@ -137,7 +138,7 @@ NOISE_ITEM_WORDS = (
 OPEN_BOX_RE = re.compile(r"(?<!未)(?:拆包|拆封)|[789]\d?成新|拍拍二手|二手自营")
 # 仅拦截“适用/适配 + 品牌/机型”，避免误伤“全球电压适配”等正文参数
 COMPAT_ACCESSORY_RE = re.compile(
-    r"(?:适用于?|适配于?)\s*(?:苹果|华为|小米|索尼|戴森|任天堂|三星|荣耀|OPPO|VIVO|apple|iphone|ipad|watch|iwatch|airpods|switch|kindle|mate|redmi|hd\d|a7m|米家|海尔|全自动)",
+    r"(?:适用于?|适配于?)\s*(?:苹果|华为|小米|索尼|戴森|大疆|任天堂|三星|荣耀|OPPO|VIVO|apple|iphone|ipad|watch|iwatch|airpods|switch|kindle|mate|redmi|dji|pocket|osmo|action|gopro|hd\d|a7m|米家|海尔|全自动)",
     re.IGNORECASE,
 )
 BRAND_SYNONYMS: dict[str, tuple[str, ...]] = {

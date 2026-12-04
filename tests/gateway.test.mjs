@@ -1,7 +1,7 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import fs from "node:fs";
-import { createGateway, isAllowedHost, extractItemKey, extractJdSkuId, parsePriceInfo, extractCaveats, signPddParams } from "../gateway/server.mjs";
+import { createGateway, isAllowedHost, extractItemKey, extractJdSkuId, parsePriceInfo, extractCaveats, signPddParams, buildRelaxedSearchQueries } from "../gateway/server.mjs";
 
 function mockResponse(body, { status = 200, url = "" } = {}) {
   const text = typeof body === "string" ? body : JSON.stringify(body);
@@ -787,4 +787,9 @@ test("/v1/search fans out across Taobao, JD, PDD, and SMZDM, filters refurbished
   // Zero image URLs in payload
   assert.equal("image" in body.platforms.taobao[0], false);
   assert.equal("pict_url" in body.platforms.taobao[0], false);
+
+  // Relaxed search query generation: drops soft modifiers like 60cm/趴姿 while ALWAYS preserving hard models/storage
+  assert.deepEqual(buildRelaxedSearchQueries("趴姿 60cm 奶蛙抱枕"), ["趴姿 60cm 奶蛙抱枕", "奶蛙抱枕"]);
+  const ssdQ = buildRelaxedSearchQueries("致态 TiPlus7100 2TB 固态硬盘");
+  assert.ok(ssdQ.every((q) => q.includes("TiPlus7100") && q.includes("2TB")));
 });

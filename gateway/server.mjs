@@ -539,6 +539,7 @@ const TB_ACCESSORY_WORDS = [
   "数据线", "充电线", "腕带", "支架", "配件", "替换头", "耳塞套", "收纳袋", "收纳盒", "收纳包", "清洁笔",
   "滤芯", "刷头", "充电器", "充电头", "底座", "存储卡", "内存卡", "扩容", "风嘴", "包装盒", "只有包装",
   "手柄", "便携屏", "副屏", "底盘", "转盘", "自拍杆", "云台保护罩", "防滑贴", "鼠标垫", "键帽", "轴体", "笔尖", "笔套", "密封圈",
+  "兔笼", "拓展框", "保护框", "遮光罩", "镜头盖", "挂绳", "快拆",
 ];
 const TB_CONTEXT_ACCESSORY_RULES = [
   ["表带", /(?:智能手表|gps版|蜂窝版)/i],
@@ -561,7 +562,7 @@ const TB_NOISE_WORDS = [
 const TB_OPEN_BOX_RE = /(?<!未)(?:拆包|拆封)|[789]\d?成新|拍拍二手|二手自营/;
 const NOISE_SHOP_RE = /(?:二手|拍拍|回收|租机|租赁)/;
 const TB_COMPAT_RE =
-  /(?:适用于?|适配于?)\s*(?:苹果|华为|小米|索尼|戴森|任天堂|三星|荣耀|OPPO|VIVO|apple|iphone|ipad|watch|iwatch|airpods|switch|kindle|mate|redmi|hd\d|a7m|米家|海尔)/i;
+  /(?:适用于?|适配于?)\s*(?:苹果|华为|小米|索尼|戴森|大疆|任天堂|三星|荣耀|OPPO|VIVO|apple|iphone|ipad|watch|iwatch|airpods|switch|kindle|mate|redmi|dji|pocket|osmo|action|gopro|hd\d|a7m|米家|海尔)/i;
 const TB_VARIANT_MODIFIERS = ["pro max", "pro+", "ultra", "max", "plus", "mini", "lite", "air", "se", "fe", "至尊版", "青春版", "活力版", "note"];
 
 function extractSlotsJs(text) {
@@ -1434,6 +1435,64 @@ async function fetchOfficialPdd(query, titleHint, env, fetchImpl, cache = null, 
   throw err;
 }
 
+export function buildRelaxedSearchQueries(keyword) {
+  const raw = String(keyword || "").replace(/[，,、/]+/g, " ").replace(/\s+/g, " ").trim();
+  if (!raw) return [];
+  const out = [raw];
+  const tokens = raw.split(" ").filter(Boolean);
+  if (tokens.length <= 1) return out;
+
+  const qSlots = extractSlotsJs(raw);
+  const isHardTok = (t) => {
+    const tl = t.toLowerCase();
+    if (/^\d+(?:\.\d+)?(?:tb|gb|mb|g|t|寸|英寸|匹|升|l|w|hz)$/i.test(tl)) return true;
+    if (/[a-z].*\d|\d.*[a-z]/i.test(tl) && !/^\d+(?:\.\d+)?(?:cm|mm|m|厘米|毫米|米)$/i.test(tl)) return true;
+    for (const m of qSlots.models) if (tl.includes(m)) return true;
+    for (const v of qSlots.variants) if (tl.includes(v)) return true;
+    return false;
+  };
+  const isSoftTok = (t) => {
+    if (isHardTok(t)) return false;
+    return /^\d+(?:\.\d+)?(?:cm|mm|m|厘米|毫米|米|元以内?|以内?|内|左右)$/i.test(t)
+      || /^(?:春秋|春夏|秋冬|春季|夏季|秋季|冬季|薄款|厚款|加厚|加绒|不加绒|宽松|修身|合身|常规|大号|中号|小号|特大号|趴姿|站姿|坐姿|立体|平面|男女|男款|女款|情侣|学生|宿舍|家用|便携|网红|可爱|搞怪|预算不限|不限)$/i.test(t);
+  };
+
+  const nonSoft = tokens.filter((t) => !isSoftTok(t));
+  if (nonSoft.length >= 1 && nonSoft.length < tokens.length) {
+    const q1 = nonSoft.join(" ");
+    if (!out.includes(q1)) out.push(q1);
+  }
+  const hard = tokens.filter(isHardTok);
+  const nonHard = (nonSoft.length ? nonSoft : tokens).filter((t) => !isHardTok(t));
+  if (nonHard.length > 0) {
+    const coreNoun = nonHard[nonHard.length - 1];
+    const qCore = [...hard, coreNoun].join(" ").trim();
+    if (qCore.length >= 2 && !out.includes(qCore)) out.push(qCore);
+    const longest = [...nonHard].sort((a, b) => b.length - a.length)[0];
+    if (longest && longest !== coreNoun) {
+      const qLong = [...hard, longest].join(" ").trim();
+      if (qLong.length >= 2 && !out.includes(qLong)) out.push(qLong);
+    }
+  }
+  return out.slice(0, 3);
+}
+
+function scoreKeywordModifierMatch(keyword, title) {
+  const tl = String(title || "").toLowerCase();
+  const tokens = String(keyword || "").replace(/[，,、/]+/g, " ").split(/\s+/).filter(Boolean);
+  let score = 0;
+  for (const t of tokens) {
+    const low = t.toLowerCase();
+    if (tl.includes(low)) {
+      score += 2;
+    } else if (/^[\u4e00-\u9fff]{2}$/.test(low) && tl.includes(low[0])) {
+      // 如 "趴姿" 命中 "趴款" / "趴趴"
+      score += 1;
+    }
+  }
+  return score;
+}
+
 function isSearchCandidateAcceptable(keyword, candTitle, candShop = "") {
   const ql = String(keyword || "").toLowerCase();
   const cand = String(candTitle || "").trim();
@@ -1775,16 +1834,17 @@ export function createGateway(env = process.env, fetchImpl = globalThis.fetch) {
           return Array.isArray(raw?.content) ? raw.content : [];
         };
         let list = [];
+        const relaxedQueries = buildRelaxedSearchQueries(keyword);
         try {
-          list = await fetchTbRaw(keyword);
+          list = await fetchTbRaw(relaxedQueries[0]);
         } catch (firstErr) {
           await new Promise((r) => setTimeout(r, 350));
-          list = await fetchTbRaw(keyword).catch(() => { throw firstErr; });
+          list = await fetchTbRaw(relaxedQueries[0]).catch(() => { throw firstErr; });
         }
         if (list.length === 0) {
-          const altQueries = buildZtkSearchQueries(keyword).filter((q) => q && q !== keyword);
-          if (altQueries.length > 0) {
-            list = await fetchTbRaw(altQueries[0]).catch(() => []);
+          for (const altQ of relaxedQueries.slice(1)) {
+            list = await fetchTbRaw(altQ).catch(() => []);
+            if (list.length > 0) break;
           }
         }
         const items = [];
@@ -1820,10 +1880,11 @@ export function createGateway(env = process.env, fetchImpl = globalThis.fetch) {
             tags,
             link,
             resolved_query: isEncryptedTaobaoId(taoId) ? taoId : "",
+            _rel: scoreKeywordModifierMatch(keyword, title),
           });
         }
-        items.sort((a, b) => ((b.tags.includes("天猫") ? 1 : 0) - (a.tags.includes("天猫") ? 1 : 0)) || (Number(b.sales || 0) - Number(a.sales || 0)));
-        platforms.taobao = items.slice(0, limit);
+        items.sort((a, b) => (b._rel - a._rel) || ((b.tags.includes("天猫") ? 1 : 0) - (a.tags.includes("天猫") ? 1 : 0)) || (Number(b.sales || 0) - Number(a.sales || 0)));
+        platforms.taobao = items.slice(0, limit).map(({ _rel, ...rest }) => rest);
         readiness.taobao = { ok: true, error: "", checked_at: Date.now() };
       })().catch((e) => {
         platforms.taobao = [];
@@ -1838,11 +1899,11 @@ export function createGateway(env = process.env, fetchImpl = globalThis.fetch) {
         if (wantedSet.has("taobao")) await new Promise((r) => setTimeout(r, 150));
         const jdBase = (env.ZTK_JD_URL || DEFAULT_ZTK_JD_URL).trim();
         const unionId = (env.ZTK_JD_UNION_ID || env.JD_UNION_ID || "").trim();
-        const fetchJdList = async (extra) => {
+        const fetchJdList = async (qStr, extra) => {
           const params = new URLSearchParams({
             appkey: env.ZTK_APPKEY.trim(),
             unionId,
-            keyword,
+            keyword: qStr,
             pageIndex: "1",
             pageSize: "20",
             ...extra,
@@ -1901,16 +1962,25 @@ export function createGateway(env = process.env, fetchImpl = globalThis.fetch) {
               tags,
               link: payload.link,
               resolved_query: payload.resolved_query,
+              _rel: scoreKeywordModifierMatch(keyword, payload.title),
             });
           }
           return out;
         };
-        let items = parseJdCandidates(await fetchJdList({ sortName: "inOrderCount30Days", sort: "desc" }));
-        if (items.length === 0) {
-          items = parseJdCandidates(await fetchJdList({}).catch(() => []));
+        const jdQueries = buildRelaxedSearchQueries(keyword);
+        let items = [];
+        for (const jq of jdQueries) {
+          items = parseJdCandidates(await fetchJdList(jq, { sortName: "inOrderCount30Days", sort: "desc" }));
+          if (items.length > 0) break;
         }
-        items.sort((a, b) => ((b.tags.includes("京东自营") ? 1 : 0) - (a.tags.includes("京东自营") ? 1 : 0)) || (b.comments - a.comments));
-        platforms.jd = items.slice(0, limit);
+        if (items.length === 0) {
+          for (const jq of jdQueries) {
+            items = parseJdCandidates(await fetchJdList(jq, {}).catch(() => []));
+            if (items.length > 0) break;
+          }
+        }
+        items.sort((a, b) => (b._rel - a._rel) || ((b.tags.includes("京东自营") ? 1 : 0) - (a.tags.includes("京东自营") ? 1 : 0)) || (b.comments - a.comments));
+        platforms.jd = items.slice(0, limit).map(({ _rel, ...rest }) => rest);
         readiness.jd = { ok: true, error: "", checked_at: Date.now() };
       })().catch((e) => {
         platforms.jd = [];
