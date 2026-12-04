@@ -187,6 +187,7 @@ const CAVEAT_RULES = [
   [/教育优惠|学生价/i, "需教育优惠"],
   [/拼单|万人团/i, "需拼单"],
   [/百亿补贴/i, "百亿补贴"],
+  [/临期|效期至|清仓临期/i, "临期"],
 ];
 
 export function extractCaveats(text) {
@@ -223,10 +224,6 @@ export function parsePriceInfo(text) {
     if (Number.isFinite(num) && num > 0) return { price: num, currency: "CNY" };
   }
   return { price: 0, currency: "" };
-}
-
-function extractTitlePrice(text) {
-  return parsePriceInfo(text).price;
 }
 
 function toNonNegInt(val) {
@@ -611,8 +608,14 @@ const BRAND_SYNONYMS_JS = {
   asics: ["asics", "亚瑟士"], 亚瑟士: ["asics", "亚瑟士"],
   zhitai: ["zhitai", "致态"], 致态: ["zhitai", "致态"],
   bose: ["bose", "博士"],
+  anker: ["anker", "安克"], 安克: ["anker", "安克"],
+  lancome: ["lancome", "兰蔻"], 兰蔻: ["lancome", "兰蔻"],
+  pilot: ["pilot", "百乐"], 百乐: ["pilot", "百乐"],
   oppo: ["oppo"], vivo: ["vivo"],
 };
+const ADULT_WEAR_QUERY_RE = /(?:卫衣|防晒衣|外套|羽绒服|冲锋衣|跑鞋|跑步鞋|运动鞋|皮鞋|板鞋|牛仔裤|裤子|衬衫|连衣裙|夹克|毛衣|大衣|风衣|短袖|t恤|男款|女款|男士|女士|情侣|(?<![男女])(?:男|女)(?!童))/i;
+const KIDS_QUERY_RE = /(?:儿童|童装|男童|女童|大童|小童|幼童|宝宝|婴儿|小孩|亲子|母婴)/;
+const KIDS_WEAR_CAND_RE = /(?:儿童|童装|男童|女童|中大童|小童|幼童|宝宝|婴儿|婴幼儿)/;
 const UNIT_LOOKAHEAD_STR = "(?:tb|gb|mb|kg|ml|cm|mm|g|l|w|m|p|hz|mah|寸|英寸|匹|升|包|卷|瓶|箱|盒|袋|片|支|颗|粒|件|套|码|元|块|折|岁|斤|两|克|厘米|毫米|米|毫安|以?内|以下|以上|左右|新款|年|款|[-~–+])";
 const SPACED_MODEL_RE = new RegExp(`(?<![a-z0-9])([a-z]{2,10})\\s+(\\d{1,3}[a-z]?)(?![a-z0-9]|\\s*${UNIT_LOOKAHEAD_STR})`, "g");
 const MODEL_TOKEN_RE = new RegExp(`(?<![a-z0-9])(?:[a-z]{1,6}[-_]?\\d{1,5}[a-z0-9]*|\\d{4,6})(?![a-z0-9]|\\s*${UNIT_LOOKAHEAD_STR})`, "g");
@@ -647,6 +650,12 @@ function extractSlotsJs(text) {
   }
   for (const m of s.matchAll(/(?<!\d)(\d)\s*t(?![a-z])/g)) {
     numUnits.add(`${m[1]}tb`);
+  }
+  for (const m of s.matchAll(/(?<!\d)(\d{3,6})\s*(?:mah|毫安时?)(?![a-z])/g)) {
+    numUnits.add(`${m[1]}mah`);
+  }
+  for (const m of s.matchAll(/(?<!\d)(\d+(?:\.\d+)?)\s*万\s*毫安时?/g)) {
+    numUnits.add(`${Math.round(Number(m[1]) * 10000)}mah`);
   }
   for (const m of s.matchAll(/(?<!\d)(\d{2}(?:\.5)?)\s*码/g)) {
     sizes.add(`${m[1]}码`);
@@ -699,28 +708,35 @@ function isSubset(sub, sup) {
   return true;
 }
 
-function isTaobaoCandidateCompatible(userTitle, candTitle, candShop = "") {
-  const ql = String(userTitle || "").toLowerCase();
-  const cand = String(candTitle || "");
-  const shop = String(candShop || "");
+function checkCoreCompatibility(query, candTitle, candShop = "", { strictSize = true, strictVariantAll = true } = {}) {
+  const ql = String(query || "").toLowerCase();
+  const cand = String(candTitle || "").trim();
+  const shop = String(candShop || "").trim();
+  if (!cand) return null;
   const matchCand = cand.replace(TB_UPGRADE_HIJACK_RE, " ");
   const cl = matchCand.toLowerCase();
   const clCompact = cl.replace(/\s+/g, "");
-  if (TB_ACCESSORY_WORDS.some((w) => cand.includes(w) && !ql.includes(w))) return false;
+  if (TB_ACCESSORY_WORDS.some((w) => cand.includes(w) && !ql.includes(w))) return null;
   for (const [word, safeRe] of TB_CONTEXT_ACCESSORY_RULES) {
     if (cand.includes(word) && !ql.includes(word)) {
-      if (TB_CONTEXT_ACCESSORY_FORCE_REJECT_RE.test(cand) || !safeRe.test(cand)) return false;
+      if (TB_CONTEXT_ACCESSORY_FORCE_REJECT_RE.test(cand) || !safeRe.test(cand)) return null;
     }
   }
-  if (TB_NOISE_WORDS.some((w) => cand.includes(w) && !ql.includes(w))) return false;
-  if (!ql.includes("拆包") && !ql.includes("拆封") && !ql.includes("二手") && !ql.includes("成新") && TB_OPEN_BOX_RE.test(cand)) return false;
-  if (shop && !ql.includes("二手") && !ql.includes("拍拍") && !ql.includes("租") && NOISE_SHOP_RE.test(shop)) return false;
-  if (!ql.includes("适用") && !ql.includes("适配") && TB_COMPAT_RE.test(cand)) return false;
+  if (TB_NOISE_WORDS.some((w) => cand.includes(w) && !ql.includes(w))) return null;
+  if (!ql.includes("拆包") && !ql.includes("拆封") && !ql.includes("二手") && !ql.includes("成新") && TB_OPEN_BOX_RE.test(cand)) return null;
+  if (shop && !ql.includes("二手") && !ql.includes("拍拍") && !ql.includes("租") && NOISE_SHOP_RE.test(shop)) return null;
+  if (ADULT_WEAR_QUERY_RE.test(ql) && !KIDS_QUERY_RE.test(ql) && KIDS_WEAR_CAND_RE.test(cand)) return null;
+  if (!ql.includes("适用") && !ql.includes("适配") && TB_COMPAT_RE.test(cand)) return null;
 
-  const qSlots = extractSlotsJs(userTitle);
+  const qSlots = extractSlotsJs(query);
   const cSlots = extractSlotsJs(candTitle);
-  if (!isSubset(qSlots.numUnits, cSlots.numUnits)) return false;
-  // 防京东/淘宝多规格堆砌标题（如 "1T 2T 4TB ... 实际SKU 1TB"）：若候选含多个同级容量且末尾容量不等于目标容量则拒绝
+  if (!isSubset(qSlots.numUnits, cSlots.numUnits)) return null;
+  if (strictSize ? !isSubset(qSlots.sizes, cSlots.sizes) : (qSlots.sizes.size > 0 && cSlots.sizes.size > 0 && !isSubset(qSlots.sizes, cSlots.sizes))) {
+    return null;
+  }
+  if (!isSubset(qSlots.variants, cSlots.variants)) return null;
+
+  // 防多容量堆砌标题（如 "1T 2T 4TB ... 实际SKU 1TB"）
   const storageTokens = [...cl.matchAll(/(?<!\d)(\d+(?:\.\d+)?)\s*(tb|t|gb|g)(?![a-z])/g)]
     .map((m) => {
       const n = Number(m[1]);
@@ -728,30 +744,33 @@ function isTaobaoCandidateCompatible(userTitle, candTitle, candShop = "") {
       return u === "tb" || n >= 64 ? `${m[1]}${u}` : "";
     })
     .filter(Boolean);
-  const distinctStorage = new Set(storageTokens);
-  if (distinctStorage.size >= 2) {
+  if (new Set(storageTokens).size >= 2) {
     const qStorage = [...qSlots.numUnits].filter((x) => x.endsWith("tb") || (x.endsWith("gb") && Number(x.slice(0, -2)) >= 64));
-    if (qStorage.length === 1 && storageTokens[storageTokens.length - 1] !== qStorage[0]) {
-      return false;
+    if (qStorage.length === 1 && storageTokens[storageTokens.length - 1] !== qStorage[0]) return null;
+  }
+
+  const strictModelMode = strictVariantAll || qSlots.models.size > 0 || qSlots.variants.size > 0 || /[a-z]{2,}/i.test(ql);
+  if (strictModelMode) {
+    const exclusiveExtras = ["pro max", "pro+", "ultra", "plus", "mini", "lite", "至尊版", "青春版", "note"];
+    for (const v of cSlots.variants) {
+      if (!qSlots.variants.has(v) && exclusiveExtras.includes(v)) return null;
     }
+    if (cSlots.variants.has("pro") && !qSlots.variants.has("pro") && !ql.includes("pro")) return null;
   }
-  if (!isSubset(qSlots.sizes, cSlots.sizes)) return false;
-  if (!isSubset(qSlots.variants, cSlots.variants)) return false;
-  const exclusiveExtras = ["pro max", "pro+", "ultra", "plus", "mini", "lite", "至尊版", "青春版", "note"];
-  for (const v of cSlots.variants) {
-    if (!qSlots.variants.has(v) && exclusiveExtras.includes(v)) return false;
-  }
-  if (cSlots.variants.has("pro") && !qSlots.variants.has("pro") && !ql.includes("pro")) return false;
   for (const m of qSlots.models) {
     if (/^[a-z0-9._-]+$/i.test(m)) {
       const esc = m.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
       const flex = esc.replace(/(?<=[a-z])(?=\d)|(?<=\d)(?=[a-z])/gi, "\\s*");
-      if (!new RegExp(`(?<![a-z0-9])${flex}(?!\\d|[a-z](?![a-z]))`, "i").test(cl)) return false;
+      if (!new RegExp(`(?<![a-z0-9])${flex}(?!\\d|[a-z](?![a-z]))`, "i").test(cl)) return null;
     } else if (!clCompact.includes(m)) {
-      return false;
+      return null;
     }
   }
-  return { ok: true, hasModel: qSlots.models.size > 0 };
+  return { ok: true, hasModel: qSlots.models.size > 0, cl, clCompact, shop };
+}
+
+function isTaobaoCandidateCompatible(userTitle, candTitle, candShop = "") {
+  return checkCoreCompatibility(userTitle, candTitle, candShop, { strictSize: true, strictVariantAll: true }) || false;
 }
 
 function parseZtkTaobaoItem(raw, fallbackLink, fallbackKey = "", extra = {}) {
@@ -1550,12 +1569,25 @@ export function buildRelaxedSearchQueries(keyword) {
   const q1 = nonSoftTokens.join(" ").trim();
   if (q1.length >= 2 && !out.includes(q1)) out.push(q1);
 
-  // 2. 粘连中文+硬单位拆空格（如 "显示器27寸" -> "显示器 27寸"），提升淘宝/京东分词召回
+  // 2. 粘连中文+硬单位拆空格（如 "显示器27寸" -> "显示器 27寸"）或毫安↔mAh 写法互换
   const spacedUnit = (q1 || raw)
     .replace(/([\u4e00-\u9fff])(\d+(?:\.\d+)?\s*(?:tb|gb|mb|kg|ml|g|l|w|hz|寸|英寸|匹|升|包|卷|瓶|箱|盒))/gi, "$1 $2")
     .replace(/\s+/g, " ")
     .trim();
   if (spacedUnit.length >= 2 && !out.includes(spacedUnit)) out.push(spacedUnit);
+
+  const baseForUnitAlt = q1 || raw;
+  if (/(?:\d\s*毫安时?|\d\s*万\s*毫安时?)/i.test(baseForUnitAlt)) {
+    const mahAlt = baseForUnitAlt
+      .replace(/(\d+(?:\.\d+)?)\s*万\s*毫安时?/gi, (_, n) => `${Math.round(Number(n) * 10000)}mAh`)
+      .replace(/(\d{3,6})\s*毫安时?/gi, "$1mAh")
+      .replace(/\s+/g, " ")
+      .trim();
+    if (mahAlt.length >= 2 && !out.includes(mahAlt)) out.push(mahAlt);
+  } else if (/\d{3,6}\s*mah\b/i.test(baseForUnitAlt)) {
+    const zhAlt = baseForUnitAlt.replace(/(\d{3,6})\s*mah\b/gi, "$1毫安").replace(/\s+/g, " ").trim();
+    if (zhAlt.length >= 2 && !out.includes(zhAlt)) out.push(zhAlt);
+  }
 
   // 3. 仅在仍有 >=3 个实词时，进一步剥离颜色词（绝不砍掉品牌、硬型号或把 2 词查询砍成 1 词）
   if (nonSoftTokens.length >= 3) {
@@ -1585,66 +1617,14 @@ function scoreKeywordModifierMatch(keyword, title) {
 }
 
 function isSearchCandidateAcceptable(keyword, candTitle, candShop = "", candBrand = "") {
-  const cleanKw = stripBudgetPhrases(keyword);
-  const ql = String(cleanKw || keyword || "").toLowerCase();
-  const cand = String(candTitle || "").trim();
-  const shop = String(candShop || "").trim();
+  const cleanKw = stripBudgetPhrases(keyword) || keyword;
+  const core = checkCoreCompatibility(cleanKw, candTitle, candShop, { strictSize: false, strictVariantAll: false });
+  if (!core) return false;
+  const { cl, clCompact, shop } = core;
   const brand = String(candBrand || "").trim();
-  if (!cand) return false;
-  const matchCand = cand.replace(TB_UPGRADE_HIJACK_RE, " ");
-  const cl = matchCand.toLowerCase();
-  if (TB_ACCESSORY_WORDS.some((w) => cand.includes(w) && !ql.includes(w))) return false;
-  for (const [word, safeRe] of TB_CONTEXT_ACCESSORY_RULES) {
-    if (cand.includes(word) && !ql.includes(word)) {
-      if (TB_CONTEXT_ACCESSORY_FORCE_REJECT_RE.test(cand) || !safeRe.test(cand)) return false;
-    }
-  }
-  if (TB_NOISE_WORDS.some((w) => cand.includes(w) && !ql.includes(w))) return false;
-  if (!ql.includes("拆包") && !ql.includes("拆封") && !ql.includes("二手") && !ql.includes("成新") && TB_OPEN_BOX_RE.test(cand)) return false;
-  if (shop && !ql.includes("二手") && !ql.includes("拍拍") && !ql.includes("租") && NOISE_SHOP_RE.test(shop)) return false;
-  if (!ql.includes("适用") && !ql.includes("适配") && TB_COMPAT_RE.test(cand)) return false;
-
-  const qSlots = extractSlotsJs(cleanKw || keyword);
-  const cSlots = extractSlotsJs(candTitle);
-  if (!isSubset(qSlots.numUnits, cSlots.numUnits)) return false;
-  // 搜品场景下服鞋尺码常在 SKU 选项里，标题未标尺码时放行；仅在标题明确标了冲突尺码时拒绝
-  if (qSlots.sizes.size > 0 && cSlots.sizes.size > 0 && !isSubset(qSlots.sizes, cSlots.sizes)) return false;
-  if (!isSubset(qSlots.variants, cSlots.variants)) return false;
-
-  // 防多容量堆砌混标
-  const storageTokens = [...cl.matchAll(/(?<!\d)(\d+(?:\.\d+)?)\s*(tb|t|gb|g)(?![a-z])/g)]
-    .map((m) => {
-      const n = Number(m[1]);
-      const u = m[2] === "t" || m[2] === "tb" ? "tb" : "gb";
-      return u === "tb" || n >= 64 ? `${m[1]}${u}` : "";
-    })
-    .filter(Boolean);
-  if (new Set(storageTokens).size >= 2) {
-    const qStorage = [...qSlots.numUnits].filter((x) => x.endsWith("tb") || (x.endsWith("gb") && Number(x.slice(0, -2)) >= 64));
-    if (qStorage.length === 1 && storageTokens[storageTokens.length - 1] !== qStorage[0]) return false;
-  }
-
-  const strictModelMode = qSlots.models.size > 0 || qSlots.variants.size > 0 || /[a-z]{2,}/i.test(ql);
-  if (strictModelMode) {
-    const exclusiveExtras = ["pro max", "pro+", "ultra", "plus", "mini", "lite", "至尊版", "青春版", "note"];
-    for (const v of cSlots.variants) {
-      if (!qSlots.variants.has(v) && exclusiveExtras.includes(v)) return false;
-    }
-    if (cSlots.variants.has("pro") && !qSlots.variants.has("pro") && !ql.includes("pro")) return false;
-  }
-  const clCompact = cl.replace(/\s+/g, "");
-  for (const m of qSlots.models) {
-    if (/^[a-z0-9._-]+$/i.test(m)) {
-      const esc = m.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
-      const flex = esc.replace(/(?<=[a-z])(?=\d)|(?<=\d)(?=[a-z])/gi, "\\s*");
-      if (!new RegExp(`(?<![a-z0-9])${flex}(?!\\d|[a-z](?![a-z]))`, "i").test(cl)) return false;
-    } else if (!clCompact.includes(m)) {
-      return false;
-    }
-  }
 
   // 品牌硬守卫：用户明确点名品牌（如 苹果/优衣库/索尼/大疆）时，绝不放行其他品牌串款
-  const coreRaw = (cleanKw || keyword)
+  const coreRaw = cleanKw
     .replace(SOFT_DIM_RE, " ")
     .replace(SKU_SIZE_RE, " ")
     .replace(/[，,、/]+/g, " ")
@@ -1987,8 +1967,32 @@ export function createGateway(env = process.env, fetchImpl = globalThis.fetch) {
     const errors = {};
     const tasks = [];
     const relaxedQueries = buildRelaxedSearchQueries(keyword);
+    const mergeCaveats = (base, title, shop) => {
+      const out = Array.isArray(base) ? [...base] : [];
+      for (const c of extractCaveats(`${title || ""} ${shop || ""}`)) if (!out.includes(c)) out.push(c);
+      return out;
+    };
+    const runRelaxed = async (fetchFn, parseFn) => {
+      for (let i = 0; i < relaxedQueries.length; i += 1) {
+        const qStr = relaxedQueries[i];
+        let rawList;
+        try {
+          rawList = await fetchFn(qStr);
+        } catch (firstErr) {
+          if (i === 0) {
+            await new Promise((r) => setTimeout(r, 350));
+            rawList = await fetchFn(qStr).catch(() => { throw firstErr; });
+          } else {
+            rawList = [];
+          }
+        }
+        const parsed = parseFn(rawList);
+        if (parsed.length > 0) return parsed;
+      }
+      return [];
+    };
 
-    // 1. 淘宝 / 天猫（折淘客 api_all，检查 status，过滤后再判断是否放松查询，并在瞬时抖动时温和重试 1 次）
+    // 1. 淘宝 / 天猫（折淘客 api_all）
     if (wantedSet.has("taobao") && env.ZTK_APPKEY) {
       tasks.push((async () => {
         const base = (env.ZTK_DEALS_URL || DEFAULT_ZTK_DEALS_URL).trim();
@@ -2017,9 +2021,8 @@ export function createGateway(env = process.env, fetchImpl = globalThis.fetch) {
             if (!price) continue;
             const origin = Math.max(toPosNum(it?.size) || price, price);
             const couponAmt = toPosNum(it?.coupon_info_money);
-            const caveats = couponAmt > 0 || origin > price ? ["需领券"] : [];
-            const tags = [];
-            if (String(it?.user_type) === "1") tags.push("天猫");
+            const caveats = mergeCaveats(couponAmt > 0 || origin > price ? ["需领券"] : [], title, shop);
+            const tags = String(it?.user_type) === "1" ? ["天猫"] : [];
             const taoId = String(it?.tao_id || "").trim();
             const link = String(it?.item_url || "").trim()
               || (taoId ? `https://uland.taobao.com/item/edetail?id=${encodeURIComponent(taoId)}` : "");
@@ -2044,23 +2047,7 @@ export function createGateway(env = process.env, fetchImpl = globalThis.fetch) {
           }
           return out;
         };
-        let items = [];
-        for (let i = 0; i < relaxedQueries.length; i += 1) {
-          const qStr = relaxedQueries[i];
-          let rawList;
-          try {
-            rawList = await fetchTbRaw(qStr);
-          } catch (firstErr) {
-            if (i === 0) {
-              await new Promise((r) => setTimeout(r, 350));
-              rawList = await fetchTbRaw(qStr).catch(() => { throw firstErr; });
-            } else {
-              rawList = [];
-            }
-          }
-          items = parseTbCandidates(rawList);
-          if (items.length > 0) break;
-        }
+        const items = await runRelaxed(fetchTbRaw, parseTbCandidates);
         items.sort((a, b) => (b._rel - a._rel) || ((b.tags.includes("天猫") ? 1 : 0) - (a.tags.includes("天猫") ? 1 : 0)) || (Number(b.sales || 0) - Number(a.sales || 0)));
         platforms.taobao = items.slice(0, limit).map(({ _rel, ...rest }) => rest);
         readiness.taobao = { ok: true, error: "", checked_at: Date.now() };
@@ -2123,7 +2110,6 @@ export function createGateway(env = process.env, fetchImpl = globalThis.fetch) {
             if (seenSpu.has(dedupKey)) continue;
             seenSpu.add(dedupKey);
             const goodShare = Number(it?.goodCommentsShare);
-            const tags = it?.owner === "g" ? ["京东自营"] : [];
             out.push({
               platform: "jd",
               title: payload.title,
@@ -2132,12 +2118,12 @@ export function createGateway(env = process.env, fetchImpl = globalThis.fetch) {
               price: payload.actual_price,
               origin_price: payload.origin_price,
               currency: "CNY",
-              caveats: payload.caveats,
+              caveats: mergeCaveats(payload.caveats, payload.title, payload.shop),
               sales: it?.inOrderCount30Days ? `30天销${it.inOrderCount30Days}` : "",
               comments: toNonNegInt(it?.comments),
               good_rate: Number.isFinite(goodShare) && goodShare > 0 ? `${goodShare}%` : "",
               rating: String(it?.shopInfo?.shopLevel || "").trim(),
-              tags,
+              tags: it?.owner === "g" ? ["京东自营"] : [],
               link: payload.link,
               resolved_query: payload.resolved_query,
               _rel: scoreKeywordModifierMatch(keyword, payload.title),
@@ -2145,26 +2131,9 @@ export function createGateway(env = process.env, fetchImpl = globalThis.fetch) {
           }
           return out;
         };
-        let items = [];
-        for (let i = 0; i < relaxedQueries.length; i += 1) {
-          const jq = relaxedQueries[i];
-          let rawList;
-          try {
-            rawList = await fetchJdList(jq, { sortName: "inOrderCount30Days", sort: "desc" });
-          } catch (firstErr) {
-            if (i === 0) {
-              await new Promise((r) => setTimeout(r, 350));
-              rawList = await fetchJdList(jq, { sortName: "inOrderCount30Days", sort: "desc" }).catch(() => { throw firstErr; });
-            } else {
-              rawList = [];
-            }
-          }
-          items = parseJdCandidates(rawList);
-          if (items.length > 0) break;
-        }
+        let items = await runRelaxed((q) => fetchJdList(q, { sortName: "inOrderCount30Days", sort: "desc" }), parseJdCandidates);
         if (items.length === 0) {
-          const fallbackQ = relaxedQueries[relaxedQueries.length - 1];
-          items = parseJdCandidates(await fetchJdList(fallbackQ, {}).catch(() => []));
+          items = parseJdCandidates(await fetchJdList(relaxedQueries[relaxedQueries.length - 1], {}).catch(() => []));
         }
         items.sort((a, b) => (b._rel - a._rel) || ((b.tags.includes("京东自营") ? 1 : 0) - (a.tags.includes("京东自营") ? 1 : 0)) || (b.comments - a.comments));
         platforms.jd = items.slice(0, limit).map(({ _rel, ...rest }) => rest);
@@ -2175,7 +2144,7 @@ export function createGateway(env = process.env, fetchImpl = globalThis.fetch) {
       }));
     }
 
-    // 3. 拼多多（官方多多进宝 OpenAPI；支持软词放松、瞬时重试与相关度排序）
+    // 3. 拼多多（官方多多进宝 OpenAPI）
     if (wantedSet.has("pdd") && env.PDD_CLIENT_ID && env.PDD_CLIENT_SECRET && env.PDD_PID) {
       tasks.push((async () => {
         const pddUrl = (env.PDD_API_URL || DEFAULT_PDD_API_URL).trim();
@@ -2228,7 +2197,7 @@ export function createGateway(env = process.env, fetchImpl = globalThis.fetch) {
               price: payload.actual_price,
               origin_price: payload.origin_price,
               currency: "CNY",
-              caveats: payload.caveats,
+              caveats: mergeCaveats(payload.caveats, payload.title, payload.shop),
               sales: String(it?.sales_tip || "").trim(),
               comments: 0,
               good_rate: "",
@@ -2241,23 +2210,7 @@ export function createGateway(env = process.env, fetchImpl = globalThis.fetch) {
           }
           return out;
         };
-        let items = [];
-        for (let i = 0; i < relaxedQueries.length; i += 1) {
-          const pq = relaxedQueries[i];
-          let rawList;
-          try {
-            rawList = await fetchPddRaw(pq);
-          } catch (firstErr) {
-            if (i === 0) {
-              await new Promise((r) => setTimeout(r, 350));
-              rawList = await fetchPddRaw(pq).catch(() => { throw firstErr; });
-            } else {
-              rawList = [];
-            }
-          }
-          items = parsePddCandidates(rawList);
-          if (items.length > 0) break;
-        }
+        const items = await runRelaxed(fetchPddRaw, parsePddCandidates);
         items.sort((a, b) => (b._rel - a._rel) || ((b.caveats.includes("百亿补贴") ? 1 : 0) - (a.caveats.includes("百亿补贴") ? 1 : 0)));
         platforms.pdd = items.slice(0, limit).map(({ _rel, ...rest }) => rest);
         readiness.pdd = { ok: true, error: "", checked_at: Date.now() };
@@ -2288,7 +2241,7 @@ export function createGateway(env = process.env, fetchImpl = globalThis.fetch) {
               price: d.price,
               origin_price: d.price,
               currency: d.currency || "CNY",
-              caveats: Array.isArray(d.caveats) ? d.caveats : [],
+              caveats: mergeCaveats(d.caveats, rawTitle, d.mall),
               sales: "",
               comments: toNonNegInt(d.comments),
               good_rate: totalVotes > 0 ? `值${Math.round((d.worthy / totalVotes) * 100)}%` : "",

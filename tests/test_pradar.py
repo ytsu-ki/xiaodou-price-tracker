@@ -632,6 +632,19 @@ class PradarEndToEndTests(unittest.TestCase):
         )
         self.assertEqual([x["price"] for x in pot], [158.99])
 
+        # 2b. Adult apparel blocks kids wear; 临期 shop emits caveat; 20000毫安 matches 20000mAh / 2万毫安
+        sun = mod._filter_search_items(
+            [
+                {"title": "嘟嘟家儿童防晒衣女童薄款UPF50+", "price": 39.9, "caveats": []},
+                {"title": "木林森防晒衣女薄款UPF50+", "price": 99.0, "shop": "临期清仓专区", "caveats": []},
+            ],
+            "防晒衣 女 薄款 UPF50+", [], [], "", False,
+        )
+        self.assertEqual([x["price"] for x in sun], [99.0])
+        self.assertIn("临期", sun[0]["caveats"])
+        self.assertTrue(mod._token_in_text("20000毫安", "Anker安克充电宝20000mAh"))
+        self.assertTrue(mod._token_in_text("20000毫安", "Anker安克充电宝2万毫安"))
+
         # 3. stage + watch --candidate with raw resolved_query preserves commerce adapter
         st = self.run_cli(
             "stage",

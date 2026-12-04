@@ -137,6 +137,12 @@ NOISE_ITEM_WORDS = (
     "手机租", "双卡双待租", "租机", "租赁", "以租代购", "仅激活", "华强北", "平替", "同款",
 )
 OPEN_BOX_RE = re.compile(r"(?<!未)(?:拆包|拆封)|[789]\d?成新|拍拍二手|二手自营")
+ADULT_WEAR_QUERY_RE = re.compile(
+    r"(?:卫衣|防晒衣|外套|羽绒服|冲锋衣|跑鞋|跑步鞋|运动鞋|皮鞋|板鞋|牛仔裤|裤子|衬衫|连衣裙|夹克|毛衣|大衣|风衣|短袖|t恤|男款|女款|男士|女士|情侣|(?<![男女])(?:男|女)(?!童))",
+    re.IGNORECASE,
+)
+KIDS_QUERY_RE = re.compile(r"(?:儿童|童装|男童|女童|大童|小童|幼童|宝宝|婴儿|小孩|亲子|母婴)")
+KIDS_WEAR_CAND_RE = re.compile(r"(?:儿童|童装|男童|女童|中大童|小童|幼童|宝宝|婴儿|婴幼儿)")
 # 仅拦截“适用/适配 + 品牌/机型”，避免误伤“全球电压适配”等正文参数
 COMPAT_ACCESSORY_RE = re.compile(
     r"(?:适用于?|适配于?)\s*(?:苹果|华为|小米|索尼|戴森|大疆|任天堂|三星|荣耀|OPPO|VIVO|apple|iphone|ipad|watch|iwatch|airpods|switch|kindle|mate|redmi|dji|pocket|osmo|action|gopro|hd\d|a7m|米家|海尔|全自动)",
@@ -205,6 +211,7 @@ CAVEAT_RULES: tuple[tuple[str, str], ...] = (
     (r"教育优惠|学生价", "需教育优惠"),
     (r"拼单|万人团", "需拼单"),
     (r"百亿补贴", "百亿补贴"),
+    (r"临期|效期至|清仓临期", "临期"),
 )
 HIGH_FRICTION_CAVEATS = {"需多件", "需以旧换新", "需凑单满减"}
 
@@ -965,6 +972,12 @@ def extract_slots(text: str) -> dict[str, set[str]]:
     for m in re.finditer(r"(?<!\d)(\d)\s*t(?![a-z])", s):
         slots["num_units"].add(f"{m.group(1)}tb")
 
+    for m in re.finditer(r"(?<!\d)(\d{3,6})\s*(?:mah|毫安时?)(?![a-z])", s):
+        slots["num_units"].add(f"{m.group(1)}mah")
+
+    for m in re.finditer(r"(?<!\d)(\d+(?:\.\d+)?)\s*万\s*毫安时?", s):
+        slots["num_units"].add(f"{int(round(float(m.group(1)) * 10000))}mah")
+
     for m in re.finditer(r"(?<!\d)(\d{2}(?:\.5)?)\s*码", s):
         slots["sizes"].add(f"{m.group(1)}码")
 
@@ -1025,6 +1038,8 @@ def _is_accessory_or_noise(raw_t: str, full_t: str, prod_hint_lower: str) -> boo
     if any(w in full_t and w not in prod_hint_lower for w in NOISE_ITEM_WORDS):
         return True
     if "拆包" not in prod_hint_lower and "拆封" not in prod_hint_lower and OPEN_BOX_RE.search(full_t):
+        return True
+    if ADULT_WEAR_QUERY_RE.search(prod_hint_lower) and not KIDS_QUERY_RE.search(prod_hint_lower) and KIDS_WEAR_CAND_RE.search(raw_t):
         return True
     if "适用" not in prod_hint_lower and "适配" not in prod_hint_lower and COMPAT_ACCESSORY_RE.search(raw_t):
         return True
@@ -1091,7 +1106,7 @@ def _token_in_text(token: str, raw_text: str) -> bool:
             # 防止纯数字型号如 7100/16 误命中 7100s/16e/16G，但仍允许紧贴多字母变体词如 iPhone16Pro
             if re.search(rf"(?<!\d){re.escape(syn_c)}(?!\d|[a-z](?![a-z]))", tl):
                 return True
-        elif re.fullmatch(r"\d+(?:\.\d+)?(?:gb|g|tb|t|mb|kg|ml|l|w|hz|寸|英寸|匹|升|包|卷|瓶|箱|盒|码)", syn_c):
+        elif re.fullmatch(r"\d+(?:\.\d+)?(?:gb|g|tb|t|mb|kg|ml|l|w|hz|mah|寸|英寸|匹|升|毫安|毫安时|包|卷|瓶|箱|盒|码)", syn_c):
             num_m = re.match(r"^(\d+(?:\.\d+)?)(.+)$", syn_c)
             if num_m:
                 num_s, unit_s = num_m.group(1), num_m.group(2)
@@ -1110,6 +1125,13 @@ def _token_in_text(token: str, raw_text: str) -> bool:
                 elif unit_s in ("寸", "英寸"):
                     if re.search(rf"(?<!\d){re.escape(num_s)}\s*(?:寸|英寸)(?![a-z])", tl):
                         return True
+                elif unit_s in ("mah", "毫安", "毫安时"):
+                    if re.search(rf"(?<!\d){re.escape(num_s)}\s*(?:mah|毫安时?)(?![a-z])", tl):
+                        return True
+                    if num_s.isdigit() and int(num_s) >= 10000 and int(num_s) % 10000 == 0:
+                        wan = str(int(num_s) // 10000)
+                        if re.search(rf"(?<!\d){wan}\s*万\s*毫安时?", tl):
+                            return True
                 else:
                     if re.search(rf"(?<!\d){re.escape(num_s)}\s*{re.escape(unit_s)}(?![a-z])", tl):
                         return True
@@ -1981,6 +2003,47 @@ def cmd_stage(args):
     print(json.dumps(out, ensure_ascii=False) if args.json else f"STAGED={len(items)} BATCH={batch_id}")
 
 
+def _make_feed_channel(
+    keyword: str,
+    cfg: dict[str, Any],
+    must_kw: list[str],
+    excl_kw: list[str],
+    spec: str,
+    single_only: bool,
+) -> dict[str, Any]:
+    return {
+        "platform": "全网好价",
+        "adapter": "feed",
+        "target": _build_keyword_feed_url(keyword, cfg),
+        "extractor": "",
+        "fallback_keyword": keyword,
+        "must_keywords": must_kw,
+        "exclude_keywords": excl_kw,
+        "spec": spec,
+        "single_only": single_only,
+    }
+
+
+def _compact_json_item(item: dict[str, Any], drop_platform: bool = False) -> dict[str, Any]:
+    """裁剪空字段与默认值以压缩给大模型的 JSON token 体积，保留全部有效数据。"""
+    out: dict[str, Any] = {}
+    for k, v in item.items():
+        if drop_platform and k == "platform":
+            continue
+        if k == "currency" and v == "CNY":
+            continue
+        if k == "origin_price" and v == item.get("price"):
+            continue
+        if k == "stock" and v == "unknown":
+            continue
+        if k == "supports_stock" and not v:
+            continue
+        if v in ("", [], 0, None):
+            continue
+        out[k] = v
+    return out
+
+
 def cmd_check(args):
     """只读即时查价/跨平台比价，严格不写磁盘、不建库。"""
     cfg = load_config()
@@ -2006,17 +2069,7 @@ def cmd_check(args):
             "single_only": args.single_only,
         })
     else:
-        channels_to_check.append({
-            "platform": "全网好价",
-            "adapter": "feed",
-            "target": _build_keyword_feed_url(name, cfg),
-            "extractor": "",
-            "fallback_keyword": name,
-            "must_keywords": must_kw,
-            "exclude_keywords": excl_kw,
-            "spec": spec,
-            "single_only": args.single_only,
-        })
+        channels_to_check.append(_make_feed_channel(name, cfg, must_kw, excl_kw, spec, args.single_only))
 
     primary_res = fetch_channel_data(channels_to_check[0], read_only=True)
     results_out: list[dict[str, Any]] = []
@@ -2044,17 +2097,7 @@ def cmd_check(args):
     primary_adapter = primary_res.get("resolved_adapter") or channels_to_check[0]["adapter"]
     # 仅人民币商品自动附加中文全网好价对比，外币页面保持独立展示不混算人民币
     if primary_adapter in ("commerce", "web") and primary_currency == "CNY" and name and not name.endswith("商品"):
-        feed_ch = {
-            "platform": "全网好价",
-            "adapter": "feed",
-            "target": _build_keyword_feed_url(name, cfg),
-            "extractor": "",
-            "fallback_keyword": name,
-            "must_keywords": must_kw,
-            "exclude_keywords": excl_kw,
-            "spec": spec,
-            "single_only": args.single_only,
-        }
+        feed_ch = _make_feed_channel(name, cfg, must_kw, excl_kw, spec, args.single_only)
         feed_res = fetch_channel_data(feed_ch, allow_fallback=False, read_only=True)
         if feed_res["ok"] and not feed_res.get("no_match") and feed_res.get("price_cents"):
             results_out.append({
@@ -2126,10 +2169,10 @@ def cmd_check(args):
         sys.exit(1)
 
     if args.json:
-        out_json: dict[str, Any] = {"ok": True, "name": name, "results": results_out}
+        out_json: dict[str, Any] = {"ok": True, "name": name, "results": [_compact_json_item(r) for r in results_out]}
         if stale_ref:
             out_json["stale_reference"] = stale_ref
-        print(json.dumps(out_json, ensure_ascii=False, indent=2))
+        print(json.dumps(out_json, ensure_ascii=False, separators=(",", ":")))
         return
 
     print(f"=== 即时查价：{name} ===")
@@ -2188,7 +2231,7 @@ def _filter_search_items(
         if any(re.fullmatch(r"[a-z0-9._-]+", m) and not _token_in_text(m, match_t) for m in q_slots["models"]):
             continue
         caveats = list(it.get("caveats") or [])
-        for c in extract_caveats(title):
+        for c in extract_caveats(f"{title} {it.get('shop', '')}"):
             if c not in caveats:
                 caveats.append(c)
         if single_only and any(c in ("需多件", "需凑单满减") for c in caveats):
@@ -2261,42 +2304,32 @@ def cmd_search(args):
     )
     if res is None:
         # 兼容未升级 /v1/search 的旧网关：回落到全网好价
-        feed_ch = {
-            "platform": "全网好价",
-            "adapter": "feed",
-            "target": _build_keyword_feed_url(kw, cfg),
-            "extractor": "",
-            "fallback_keyword": kw,
-            "must_keywords": must_kw,
-            "exclude_keywords": excl_kw,
-            "spec": spec,
-            "single_only": args.single_only,
-        }
+        feed_ch = _make_feed_channel(kw, cfg, must_kw, excl_kw, spec, args.single_only)
         fr = fetch_channel_data(feed_ch, allow_fallback=False, read_only=True)
         smzdm_items = []
         if fr["ok"] and not fr.get("no_match") and fr.get("price_cents"):
             smzdm_items.append({
                 "platform": "smzdm",
                 "title": fr.get("text", ""),
-                "brand": "",
-                "shop": "",
                 "price": float(fmt_yuan(fr["price_cents"])),
-                "origin_price": float(fmt_yuan(fr["price_cents"])),
                 "currency": str(fr.get("currency") or "CNY"),
                 "caveats": fr.get("caveats") or [],
-                "sales": "",
-                "comments": 0,
-                "good_rate": "",
-                "rating": "",
-                "tags": [],
                 "link": fr.get("link", ""),
-                "resolved_query": "",
             })
         res = {"keyword": kw, "cached": False, "platforms": {"smzdm": smzdm_items}, "errors": {}}
 
     total_hits = sum(len(v) for v in res["platforms"].values())
     if args.json:
-        print(json.dumps({"ok": total_hits > 0, **res}, ensure_ascii=False, indent=2))
+        compact_out: dict[str, Any] = {
+            "ok": total_hits > 0,
+            "keyword": res["keyword"],
+            "platforms": {pk: [_compact_json_item(it, drop_platform=True) for it in arr] for pk, arr in res["platforms"].items()},
+        }
+        if res.get("cached"):
+            compact_out["cached"] = True
+        if res.get("errors"):
+            compact_out["errors"] = res["errors"]
+        print(json.dumps(compact_out, ensure_ascii=False, separators=(",", ":")))
         if total_hits == 0:
             sys.exit(1)
         return
@@ -2518,17 +2551,7 @@ def cmd_quick(args):
     ref_low_c = to_cents(args.ref_low) if args.ref_low and args.ref_low > 0 else 0
 
     if not info["url"] and not info["token"]:
-        ch = {
-            "platform": "全网好价",
-            "adapter": "feed",
-            "target": _build_keyword_feed_url(name, cfg),
-            "extractor": "",
-            "fallback_keyword": name,
-            "must_keywords": must_kw,
-            "exclude_keywords": excl_kw,
-            "spec": spec,
-            "single_only": args.single_only,
-        }
+        ch = _make_feed_channel(name, cfg, must_kw, excl_kw, spec, args.single_only)
     elif info["platform"] in ("taobao", "jd", "pdd", "douyin"):
         ch = {
             "platform": info["platform"],
@@ -2568,17 +2591,7 @@ def cmd_quick(args):
     primary_currency = str(res.get("currency") or "CNY").upper()
     # 外币页面不混挂中文人民币全网好价
     if not args.no_dual and primary_adapter in ("commerce", "web") and primary_currency == "CNY" and name and not name.endswith("商品"):
-        feed_ch = {
-            "platform": "全网好价",
-            "adapter": "feed",
-            "target": _build_keyword_feed_url(name, cfg),
-            "extractor": "",
-            "fallback_keyword": name,
-            "must_keywords": must_kw,
-            "exclude_keywords": excl_kw,
-            "spec": spec,
-            "single_only": args.single_only,
-        }
+        feed_ch = _make_feed_channel(name, cfg, must_kw, excl_kw, spec, args.single_only)
         feed_res = fetch_channel_data(feed_ch, allow_fallback=False, read_only=args.dry_run)
         if feed_res["ok"] and not feed_res.get("no_match") and feed_res.get("status") != 304:
             valid_pairs.append((feed_ch, feed_res))
@@ -2672,17 +2685,7 @@ def cmd_watch(args):
                     "single_only": args.single_only,
                 })
             elif name:
-                channels_spec.append({
-                    "platform": "全网好价",
-                    "adapter": "feed",
-                    "target": _build_keyword_feed_url(name, cfg),
-                    "extractor": "",
-                    "fallback_keyword": name,
-                    "must_keywords": must_kw,
-                    "exclude_keywords": excl_kw,
-                    "spec": spec,
-                    "single_only": args.single_only,
-                })
+                channels_spec.append(_make_feed_channel(name, cfg, must_kw, excl_kw, spec, args.single_only))
 
     if args.share:
         info = parse_share_text(args.share, resolve_short=True)

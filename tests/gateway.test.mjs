@@ -797,6 +797,7 @@ test("/v1/search fans out across Taobao, JD, PDD, and SMZDM, filters refurbished
   assert.deepEqual(buildRelaxedSearchQueries("苹果 蓝牙耳机"), ["苹果 蓝牙耳机"]);
   assert.deepEqual(buildRelaxedSearchQueries("优衣库 灰色 卫衣"), ["优衣库 灰色 卫衣", "优衣库 卫衣"]);
   assert.deepEqual(buildRelaxedSearchQueries("显示器27寸"), ["显示器27寸", "显示器 27寸"]);
+  assert.deepEqual(buildRelaxedSearchQueries("安克 充电宝 20000毫安"), ["安克 充电宝 20000毫安", "安克 充电宝 20000mAh"]);
   const ssdQ = buildRelaxedSearchQueries("致态 TiPlus7100 2TB 固态硬盘");
   assert.ok(ssdQ.every((q) => q.includes("TiPlus7100") && q.includes("2TB")));
 });
@@ -879,6 +880,31 @@ test("/v1/search guards brand/noun/spaced-model/inner-pot, relaxes after filteri
             ],
           });
         }
+        if (q.includes("防晒衣")) {
+          return mockResponse({
+            status: 200,
+            content: [
+              { tao_id: "AAA-KID00001", tao_title: "UPF50+嘟嘟家儿童防晒衣宝宝外套薄款女童夏装", shop_title: "嘟嘟家官方旗舰店", quanhou_jiage: "39.9" },
+              { tao_id: "AAA-ADU00001", tao_title: "冰丝防晒衣女夏季薄款UPF50+透气外套", shop_title: "木林森旗舰店", quanhou_jiage: "99" },
+            ],
+          });
+        }
+        if (q === "安克 充电宝 20000mAh") {
+          return mockResponse({
+            status: 200,
+            content: [
+              { tao_id: "AAA-ANK00001", tao_title: "Anker安克充电宝65W快充20000mAh自带线", shop_title: "安克官方旗舰店", pinpai_name: "Anker", quanhou_jiage: "239" },
+            ],
+          });
+        }
+        if (q.includes("瑞幸")) {
+          return mockResponse({
+            status: 200,
+            content: [
+              { tao_id: "AAA-LCK00001", tao_title: "瑞幸咖啡冻干咖啡粉18颗", shop_title: "临期清仓专区", quanhou_jiage: "42.9" },
+            ],
+          });
+        }
         return mockResponse({ status: 200, content: [] });
       }
       if (url.includes("open_jing_union_open_goods_query.ashx")) {
@@ -912,6 +938,18 @@ test("/v1/search guards brand/noun/spaced-model/inner-pot, relaxes after filteri
   // 5. Brand guard blocks OPPO when user searches 苹果 蓝牙耳机
   const rApple = JSON.parse((await gw.handle({ url: `/v1/search?platforms=taobao&keyword=${encodeURIComponent("苹果 蓝牙耳机")}` })).body);
   assert.equal(rApple.platforms.taobao.length, 0);
+
+  // 5b. Adult apparel blocks kids wear; 20000毫安 relaxes to 20000mAh; 临期 shop emits 临期 caveat
+  const rSun = JSON.parse((await gw.handle({ url: `/v1/search?platforms=taobao&keyword=${encodeURIComponent("防晒衣 女 薄款 UPF50+")}` })).body);
+  assert.equal(rSun.platforms.taobao.length, 1);
+  assert.equal(rSun.platforms.taobao[0].price, 99);
+
+  const rAnker = JSON.parse((await gw.handle({ url: `/v1/search?platforms=taobao&keyword=${encodeURIComponent("安克 充电宝 20000毫安")}` })).body);
+  assert.equal(rAnker.platforms.taobao.length, 1);
+  assert.equal(rAnker.platforms.taobao[0].price, 239);
+
+  const rLuckin = JSON.parse((await gw.handle({ url: `/v1/search?platforms=taobao&keyword=${encodeURIComponent("瑞幸 冻干咖啡 18颗")}` })).body);
+  assert.ok(rLuckin.platforms.taobao[0].caveats.includes("临期"));
 
   // 6. Partial error sets Cache-Control: no-store
   const rErrSearch = await gw.handle({ url: `/v1/search?platforms=jd&keyword=${encodeURIComponent("测试")}` });
