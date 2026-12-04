@@ -1,7 +1,7 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import fs from "node:fs";
-import { createGateway, isAllowedHost, extractItemKey, extractJdSkuId, parsePriceInfo, extractCaveats, signPddParams, buildRelaxedSearchQueries } from "../gateway/server.mjs";
+import { createGateway, isAllowedHost, extractItemKey, extractJdSkuId, parsePriceInfo, extractCaveats, signPddParams } from "../gateway/server.mjs";
 
 function mockResponse(body, { status = 200, url = "" } = {}) {
   const text = typeof body === "string" ? body : JSON.stringify(body);
@@ -773,10 +773,15 @@ test("/v1/search fans out across Taobao, JD, PDD, and SMZDM, filters refurbished
   assert.equal(r.status, 200);
   const body = JSON.parse(r.body);
   assert.equal(body.code, 0);
-  assert.equal(body.platforms.taobao.length, 1);
+  // Taobao: brand-new ranks #1; title "二手95新" is flagged + demoted to #2 (non-destructive)
+  assert.equal(body.platforms.taobao.length, 2);
   assert.equal(body.platforms.taobao[0].price, 89.9);
   assert.equal(body.platforms.taobao[0].shop, "优衣风格旗舰店");
+  assert.equal(body.platforms.taobao[0].flags, undefined);
+  assert.deepEqual(body.platforms.taobao[1].flags, ["二手/非全新"]);
+  // JD: structural cid1Name="二手商品" hard-dropped as drop.used; duplicate spuid deduplicated
   assert.equal(body.platforms.jd.length, 1);
+  assert.equal(body.diag.jd.drop.used, 1);
   assert.equal(body.platforms.jd[0].price, 129);
   assert.equal(body.platforms.jd[0].comments, 1200);
   assert.equal(body.platforms.jd[0].good_rate, "98.5%");
@@ -787,25 +792,11 @@ test("/v1/search fans out across Taobao, JD, PDD, and SMZDM, filters refurbished
   // Zero image URLs in payload
   assert.equal("image" in body.platforms.taobao[0], false);
   assert.equal("pict_url" in body.platforms.taobao[0], false);
-
-  // Lossless format normalization: strips budgets, cm/mm dims, SKU sizes, and apparel body stats, and splits glued units; NEVER rewrites semantics
-  assert.deepEqual(buildRelaxedSearchQueries("趴姿 60cm 奶蛙抱枕"), ["趴姿 60cm 奶蛙抱枕", "趴姿 奶蛙抱枕"]);
-  assert.deepEqual(buildRelaxedSearchQueries("奶蛙抱枕60cm"), ["奶蛙抱枕60cm", "奶蛙抱枕"]);
-  assert.deepEqual(buildRelaxedSearchQueries("灰色连帽卫衣 薄款 L码"), ["灰色连帽卫衣 薄款 L码", "灰色连帽卫衣 薄款"]);
-  assert.deepEqual(buildRelaxedSearchQueries("1000以内 降噪耳机"), ["1000以内 降噪耳机", "降噪耳机"]);
-  assert.deepEqual(buildRelaxedSearchQueries("大疆 Pocket 3 全能套装"), ["大疆 Pocket 3 全能套装"]);
-  assert.deepEqual(buildRelaxedSearchQueries("苹果 蓝牙耳机"), ["苹果 蓝牙耳机"]);
-  assert.deepEqual(buildRelaxedSearchQueries("优衣库 灰色 卫衣"), ["优衣库 灰色 卫衣"]);
-  assert.deepEqual(buildRelaxedSearchQueries("显示器27寸"), ["显示器27寸", "显示器 27寸"]);
-  assert.deepEqual(buildRelaxedSearchQueries("电饭煲4L"), ["电饭煲4L", "电饭煲 4L"]);
-  assert.deepEqual(buildRelaxedSearchQueries("长款轻薄羽绒服 170cm 55kg"), ["长款轻薄羽绒服 170cm 55kg", "长款轻薄羽绒服"]);
-  assert.deepEqual(buildRelaxedSearchQueries("长款轻薄羽绒服 170/55"), ["长款轻薄羽绒服 170/55", "长款轻薄羽绒服"]);
-  assert.deepEqual(buildRelaxedSearchQueries("长款轻薄羽绒服 S/M"), ["长款轻薄羽绒服 S/M", "长款轻薄羽绒服"]);
-  assert.deepEqual(buildRelaxedSearchQueries("皇家 猫粮 2kg"), ["皇家 猫粮 2kg"]);
-  assert.deepEqual(buildRelaxedSearchQueries("致态 TiPlus7100 2TB 固态硬盘"), ["致态 TiPlus7100 2TB 固态硬盘"]);
 });
 
-test("/v1/search thin-pipe + structured cat + diag recovers official Anker/Apple flagships, drops svc/acc/kids/inner-pot, ranks normal-expiry ahead of 临期, and preserves uland exact_item", async () => {
+test("/v1/search lossless zero-FN redlines: zero query mutilation, umbrella cat safety, non-destructive flags, limit=8, page=2, and uland exact_item", async () => {
+  const seenQueries = [];
+  const seenPages = [];
   const gw = createGateway(
     {
       ZTK_APPKEY: "k",
@@ -829,13 +820,31 @@ test("/v1/search thin-pipe + structured cat + diag recovers official Anker/Apple
         return mockResponse({ status: 301, content: "no commission" });
       }
       if (url.includes("api_all.ashx")) {
-        const q = new URL(url).searchParams.get("q") || "";
+        const sp = new URL(url).searchParams;
+        const q = sp.get("q") || "";
+        seenQueries.push(`tb:${q}`);
+        seenPages.push(`tb:${sp.get("page")}`);
+        if (q === "金士顿 DDR5 32G 6000 内存条") {
+          return mockResponse({
+            status: 200,
+            content: [{ tao_id: "AAA-DDR50001", tao_title: "金士顿DDR5 32G 6000 骇客神条内存条", category_name: "内存", shop_title: "金士顿官方旗舰店", quanhou_jiage: "1699", user_type: "1" }],
+          });
+        }
         if (q === "安克 充电宝 20000毫安") {
           return mockResponse({
             status: 200,
             content: [
               { tao_id: "AAA-ANK00001", tao_title: "Anker安克自带线充电宝20000毫安45W快充适用苹果华为", category_name: "移动电源", shop_title: "Anker安克官方旗舰店", quanhou_jiage: "133.44", volume: "9000", user_type: "1" },
               { tao_id: "AAA-ANK00002", tao_title: "Anker安克充电宝20000mAh自带线", category_name: "移动电源", shop_title: "第三方数码店", quanhou_jiage: "239", volume: "200" },
+            ],
+          });
+        }
+        if (q === "飞利浦 电动牙刷 HX6730") {
+          return mockResponse({
+            status: 200,
+            content: [
+              { tao_id: "AAA-HEAD0001", tao_title: "适配飞利浦电动牙刷头HX6730替换头4支", category_name: "牙刷头", shop_title: "配件店", quanhou_jiage: "29", volume: "9000" },
+              { tao_id: "AAA-HOST0001", tao_title: "飞利浦电动牙刷HX5181 HX6730声波主机", category_name: "电动牙刷", shop_title: "飞利浦店", quanhou_jiage: "159", volume: "500" },
             ],
           });
         }
@@ -875,12 +884,12 @@ test("/v1/search thin-pipe + structured cat + diag recovers official Anker/Apple
             ],
           });
         }
-        if (q === "默认四条测试") {
+        if (q === "默认八条测试") {
           return mockResponse({
             status: 200,
-            content: [1, 2, 3, 4, 5].map((n) => ({
-              tao_id: `AAA-LIM0000${n}`,
-              tao_title: `默认四条测试商品 ${n}`,
+            content: [1, 2, 3, 4, 5, 6, 7, 8, 9, 10].map((n) => ({
+              tao_id: `AAA-LIM000${n}`,
+              tao_title: `默认八条测试商品 ${n}`,
               category_name: "测试类目",
               shop_title: `店铺${n}`,
               quanhou_jiage: String(100 + n),
@@ -891,7 +900,9 @@ test("/v1/search thin-pipe + structured cat + diag recovers official Anker/Apple
         return mockResponse({ status: 200, content: [] });
       }
       if (url.includes("open_jing_union_open_goods_query.ashx")) {
-        const q = new URL(url).searchParams.get("keyword") || "";
+        const sp = new URL(url).searchParams;
+        const q = sp.get("keyword") || "";
+        seenPages.push(`jd:${sp.get("pageIndex")}`);
         if (q === "苹果 蓝牙耳机") {
           return mockResponse({
             jd_union_open_goods_query_response: {
@@ -907,27 +918,41 @@ test("/v1/search thin-pipe + structured cat + diag recovers official Anker/Apple
             },
           });
         }
-        if (q === "长款轻薄羽绒服 170/55") {
+        if (q === "德龙 咖啡机 半自动") {
           return mockResponse({
             jd_union_open_goods_query_response: {
               code: "0",
               result: JSON.stringify({
                 code: 200,
                 data: [
-                  { itemId: "AAAABBBBCCCCDDDD_KIDDWN01", skuName: "骆驼童装加绒加厚儿童羽绒服中大童 170", categoryInfo: { cid1Name: "母婴", cid2Name: "童装", cid3Name: "儿童羽绒服" }, brandName: "骆驼", priceInfo: { price: 470, lowestPrice: 470 }, shopInfo: { shopName: "骆驼官方旗舰店" }, owner: "p" },
+                  { itemId: "AAAABBBBCCCCDDDD_DELONG01", skuName: "德龙（Delonghi）咖啡机 意式半自动家用15Bar泵压", categoryInfo: { cid1Name: "家用电器", cid2Name: "厨房小电", cid3Name: "咖啡机及周边配件" }, brandName: "德龙", priceInfo: { price: 929, lowestPrice: 929 }, shopInfo: { shopName: "德龙京东自营旗舰店" }, owner: "g" },
                 ],
               }),
             },
           });
         }
-        if (q === "长款轻薄羽绒服") {
+        if (q === "迪卡侬 三合一冲锋衣 男") {
           return mockResponse({
             jd_union_open_goods_query_response: {
               code: "0",
               result: JSON.stringify({
                 code: 200,
                 data: [
-                  { itemId: "AAAABBBBCCCCDDDD_ADUDWN01", skuName: "太平鸟长款轻薄泡芙羽绒服女冬", categoryInfo: { cid1Name: "服饰内衣", cid2Name: "女装", cid3Name: "女士羽绒服" }, brandName: "太平鸟", priceInfo: { price: 399, lowestPrice: 399 }, shopInfo: { shopName: "太平鸟官方旗舰店" }, owner: "p" },
+                  { itemId: "AAAABBBBCCCCDDDD_DEC3IN1", skuName: "迪卡侬男款三合一冲锋衣可拆卸抓绒内胆防风防水登山服", categoryInfo: { cid1Name: "运动户外", cid2Name: "户外服饰", cid3Name: "冲锋衣裤" }, brandName: "迪卡侬", priceInfo: { price: 349.9, lowestPrice: 349.9 }, shopInfo: { shopName: "迪卡侬官方旗舰店" }, owner: "p" },
+                ],
+              }),
+            },
+          });
+        }
+        if (q === "飞天茅台 53度 500ml") {
+          return mockResponse({
+            jd_union_open_goods_query_response: {
+              code: "0",
+              result: JSON.stringify({
+                code: 200,
+                data: [
+                  { itemId: "AAAABBBBCCCCDDDD_MT_FLAW", skuName: "茅台 飞天 53度 500ml 单瓶【B类瑕疵喝品】", categoryInfo: { cid1Name: "酒类", cid2Name: "白酒", cid3Name: "白酒" }, brandName: "茅台", priceInfo: { price: 1666, lowestPrice: 1666 }, shopInfo: { shopName: "京东超市微瑕名酒自营专区" }, comments: 9000, owner: "g" },
+                  { itemId: "AAAABBBBCCCCDDDD_MT_OK01", skuName: "茅台 飞天 53度 500ml 单瓶装", categoryInfo: { cid1Name: "酒类", cid2Name: "白酒", cid3Name: "白酒" }, brandName: "茅台", priceInfo: { price: 1899, lowestPrice: 1899 }, shopInfo: { shopName: "贵州茅台酒京东自营旗舰店" }, comments: 5000, owner: "g" },
                 ],
               }),
             },
@@ -936,7 +961,8 @@ test("/v1/search thin-pipe + structured cat + diag recovers official Anker/Apple
         return mockResponse({ status: 502 }, { status: 502 });
       }
       if (url.includes("pinduoduo.com")) {
-        const q = new URLSearchParams(opts.body).get("keyword") || "";
+        const sp = new URLSearchParams(opts.body);
+        const q = sp.get("keyword") || "";
         if (q.includes("大疆")) {
           return mockResponse({
             goods_search_response: {
@@ -947,71 +973,94 @@ test("/v1/search thin-pipe + structured cat + diag recovers official Anker/Apple
             },
           });
         }
+        if (q === "雅马哈 F310 民谣吉他") {
+          return mockResponse({
+            goods_search_response: {
+              goods_list: [
+                { goods_sign: "E9_YMH_F310_01", goods_id: 3, goods_name: "雅马哈F310民谣吉他41寸入门", category_name: "乐器/吉他/钢琴/配件", brand_name: "Yamaha", min_group_price: 57590, min_normal_price: 69900 },
+              ],
+            },
+          });
+        }
         return mockResponse({ goods_search_response: { goods_list: [] } });
       }
       return mockResponse({});
     }
   );
 
-  // 1. Official Anker flagship ("适用苹果") is KEPT at #1 with structured cat
+  // 1. ZERO query mutilation: "金士顿 DDR5 32G 6000 内存条" sent verbatim (NEVER rewritten to "存条")
+  const rDdr5 = JSON.parse((await gw.handle({ url: `/v1/search?platforms=taobao&keyword=${encodeURIComponent("金士顿 DDR5 32G 6000 内存条")}` })).body);
+  assert.equal(rDdr5.platforms.taobao[0].price, 1699);
+  assert.ok(seenQueries.includes("tb:金士顿 DDR5 32G 6000 内存条"));
+
+  // 2. Umbrella categories ("咖啡机及周边配件", "乐器/吉他/钢琴/配件") are NEVER dropped or falsely flagged
+  const rDel = JSON.parse((await gw.handle({ url: `/v1/search?platforms=jd&keyword=${encodeURIComponent("德龙 咖啡机 半自动")}` })).body);
+  assert.equal(rDel.platforms.jd[0].price, 929);
+  assert.equal(rDel.platforms.jd[0].flags, undefined);
+
+  const rYmh = JSON.parse((await gw.handle({ url: `/v1/search?platforms=pdd&keyword=${encodeURIComponent("雅马哈 F310 民谣吉他")}` })).body);
+  assert.equal(rYmh.platforms.pdd[0].price, 575.9);
+  assert.equal(rYmh.platforms.pdd[0].flags, undefined);
+
+  // 3. Official Anker flagship ("适用苹果") & Apple JD self-operated AirPods Pro 3 + AirPods 5 ("适用iPhone") kept cleanly; accessory flagged & demoted
   const rAnker = JSON.parse((await gw.handle({ url: `/v1/search?platforms=taobao&keyword=${encodeURIComponent("安克 充电宝 20000毫安")}` })).body);
   assert.equal(rAnker.platforms.taobao[0].price, 133.44);
   assert.equal(rAnker.platforms.taobao[0].shop, "Anker安克官方旗舰店");
   assert.equal(rAnker.platforms.taobao[0].cat, "移动电源");
-  assert.equal(rAnker.diag.taobao.raw, 2);
-  assert.equal(rAnker.diag.taobao.kept, 2);
 
-  // 2. Official Apple JD self-operated AirPods Pro 3 + AirPods 5 ("适用iPhone") are BOTH KEPT; accessory cat dropped in diag
   const rAppleJd = JSON.parse((await gw.handle({ url: `/v1/search?platforms=jd&keyword=${encodeURIComponent("苹果 蓝牙耳机")}` })).body);
-  assert.equal(rAppleJd.platforms.jd.length, 2);
-  assert.deepEqual(rAppleJd.platforms.jd.map((x) => x.price).sort((a, b) => a - b), [999, 1549]);
-  assert.equal(rAppleJd.platforms.jd[0].cat, "影音娱乐/蓝牙/无线耳机");
-  assert.equal(rAppleJd.diag.jd.raw, 3);
-  assert.equal(rAppleJd.diag.jd.drop.acc, 1);
+  assert.deepEqual(rAppleJd.platforms.jd.slice(0, 2).map((x) => x.price).sort((a, b) => a - b), [999, 1549]);
+  assert.deepEqual(rAppleJd.platforms.jd[2].flags, ["疑似配件"]);
 
-  // 3. PDD DJI rental (服务充值) + accessory (3C数码配件) return kept=0 with crystal-clear diag.pdd.drop
+  // 4. PDD DJI: structural "服务充值" hard-dropped as drop.svc; "3C数码配件" kept with flags:["疑似配件"]
   const rDjiPdd = JSON.parse((await gw.handle({ url: `/v1/search?platforms=pdd&keyword=${encodeURIComponent("大疆 Pocket 3 全能套装")}` })).body);
-  assert.equal(rDjiPdd.platforms.pdd.length, 0);
-  assert.deepEqual(rDjiPdd.diag.pdd, { raw: 2, kept: 0, drop: { svc: 1, acc: 1 } });
+  assert.equal(rDjiPdd.diag.pdd.drop.svc, 1);
+  assert.equal(rDjiPdd.platforms.pdd.length, 1);
+  assert.deepEqual(rDjiPdd.platforms.pdd[0].flags, ["疑似配件"]);
 
-  // 4. JD "长款轻薄羽绒服 170/55" drops 100% kids wear, auto-falls back via lossless norm_q, and recovers adult down jacket
-  const rDownJd = JSON.parse((await gw.handle({ url: `/v1/search?platforms=jd&keyword=${encodeURIComponent("长款轻薄羽绒服 170/55")}` })).body);
-  assert.equal(rDownJd.platforms.jd.length, 1);
-  assert.equal(rDownJd.platforms.jd[0].price, 399);
-  assert.equal(rDownJd.diag.jd.norm_q, "长款轻薄羽绒服");
+  // 5. Toothbrush host floats #1 ahead of flagged brush head; 3-in-1 jacket with 抓绒内胆 clean; cookware 内胆 flagged & demoted
+  const rTb = JSON.parse((await gw.handle({ url: `/v1/search?platforms=taobao&keyword=${encodeURIComponent("飞利浦 电动牙刷 HX6730")}` })).body);
+  assert.equal(rTb.platforms.taobao[0].price, 159);
+  assert.equal(rTb.platforms.taobao[0].flags, undefined);
+  assert.deepEqual(rTb.platforms.taobao[1].flags, ["疑似配件"]);
 
-  // 5. Inner-pot accessory dropped as acc; 4升 real rice cooker kept
+  const rJacket = JSON.parse((await gw.handle({ url: `/v1/search?platforms=jd&keyword=${encodeURIComponent("迪卡侬 三合一冲锋衣 男")}` })).body);
+  assert.equal(rJacket.platforms.jd[0].price, 349.9);
+  assert.equal(rJacket.platforms.jd[0].flags, undefined);
+
   const rCook = JSON.parse((await gw.handle({ url: `/v1/search?platforms=taobao&keyword=${encodeURIComponent("电饭煲4L")}` })).body);
-  assert.equal(rCook.platforms.taobao.length, 1);
   assert.equal(rCook.platforms.taobao[0].price, 159);
-  assert.equal(rCook.diag.taobao.drop.acc, 1);
+  assert.deepEqual(rCook.platforms.taobao[1].flags, ["疑似配件"]);
 
-  // 6. Spaced model "罗技 MX Master 3S" ranks real Master 3S #1 ahead of Master4 upgrade-hijack
+  // 6. Spaced model Master 3S ranks #1; adult sunwear ranks #1 ahead of flagged 童装; 临期 & 微瑕 rank behind pristine
   const rMouse = JSON.parse((await gw.handle({ url: `/v1/search?platforms=taobao&keyword=${encodeURIComponent("罗技 MX Master 3S")}` })).body);
   assert.equal(rMouse.platforms.taobao[0].price, 440.64);
 
-  // 7. Adult sunwear drops kids cat as drop.kids; 临期 kept with caveat but ranked AFTER normal-expiry same-platform item
   const rSun = JSON.parse((await gw.handle({ url: `/v1/search?platforms=taobao&keyword=${encodeURIComponent("防晒衣 女 薄款 UPF50+")}` })).body);
-  assert.equal(rSun.platforms.taobao.length, 1);
   assert.equal(rSun.platforms.taobao[0].price, 99);
-  assert.equal(rSun.diag.taobao.drop.kids, 1);
+  assert.deepEqual(rSun.platforms.taobao[1].flags, ["童装"]);
 
   const rLuckin = JSON.parse((await gw.handle({ url: `/v1/search?platforms=taobao&keyword=${encodeURIComponent("瑞幸 冻干咖啡 18颗")}` })).body);
-  assert.equal(rLuckin.platforms.taobao.length, 2);
   assert.equal(rLuckin.platforms.taobao[0].price, 59.9);
-  assert.equal(rLuckin.platforms.taobao[1].price, 42.9);
   assert.ok(rLuckin.platforms.taobao[1].caveats.includes("临期"));
 
-  // 8. Default search limit is 4
-  const rLim = JSON.parse((await gw.handle({ url: `/v1/search?platforms=taobao&keyword=${encodeURIComponent("默认四条测试")}` })).body);
-  assert.equal(rLim.platforms.taobao.length, 4);
+  const rMoutai = JSON.parse((await gw.handle({ url: `/v1/search?platforms=jd&keyword=${encodeURIComponent("飞天茅台 53度 500ml")}` })).body);
+  assert.equal(rMoutai.platforms.jd[0].price, 1899);
+  assert.ok(rMoutai.platforms.jd[1].caveats.includes("微瑕"));
 
-  // 9. Partial error records diag.jd.err and sets Cache-Control: no-store
+  // 7. Default search limit is 8; page=2 forwards to upstream and echoes in response
+  const rLim = JSON.parse((await gw.handle({ url: `/v1/search?platforms=taobao&keyword=${encodeURIComponent("默认八条测试")}` })).body);
+  assert.equal(rLim.platforms.taobao.length, 8);
+  const rPage2 = JSON.parse((await gw.handle({ url: `/v1/search?platforms=taobao&page=2&keyword=${encodeURIComponent("默认八条测试")}` })).body);
+  assert.equal(rPage2.page, 2);
+  assert.ok(seenPages.includes("tb:2"));
+
+  // 8. Partial error records diag.jd.err and sets Cache-Control: no-store
   const rErrSearch = await gw.handle({ url: `/v1/search?platforms=jd&keyword=${encodeURIComponent("触发报错")}` });
   assert.equal(rErrSearch.headers["Cache-Control"], "no-store");
   assert.match(JSON.parse(rErrSearch.body).diag.jd.err, /502/);
 
-  // 10. uland.taobao.com/item/edetail?id=<encrypted> resolves exact_item directly; 422 does not poison readiness.taobao
+  // 9. uland.taobao.com/item/edetail?id=<encrypted> resolves exact_item directly; 422 does not poison readiness.taobao
   const rUland = await gw.handle({
     url: `/v1/price?platform=taobao&query=${encodeURIComponent("https://uland.taobao.com/item/edetail?id=7gamRaVc4t53O8o3nJfQ6sgUV-YRGY39sjKKZjb3dTRB")}`,
   });

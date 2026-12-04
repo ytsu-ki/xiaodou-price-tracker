@@ -83,7 +83,17 @@ URL_RE = re.compile(r"https?://[^\s<>\"'\]）)】)]+")
 TB_TOKEN_RE = re.compile(r"([¥￥$€£₴₳¢《(]\s*(?:[A-Z]{2}\d{3,4}\s+)?[A-Za-z0-9]{8,16}\s*[¥￥$€£₴₳¢》)])")
 STATIC_RULE_RE = re.compile(r"^(<=|>=|<|>)\s*(\d+(?:\.\d{1,2})?)$")
 PLAIN_NUM_RE = re.compile(r"^[¥￥$]?\s*(\d+(?:\.\d{1,2})?)\s*元?$")
-DROP_RULE_RE = re.compile(r"^(?:drop\s*>=\s*|降(?:价)?\s*)(\d+(?:\.\d+)?)\s*%$", re.IGNORECASE)
+CN_LE_RULE_RE = re.compile(
+    r"^(?:(?:低于|不到|少于|不超过|降到|跌破|≤)\s*[¥￥$]?\s*(\d+(?:\.\d{1,2})?)\s*元?(?:以[下内])?"
+    r"|[¥￥$]?\s*(\d+(?:\.\d{1,2})?)\s*元?\s*以[下内]"
+    r"|<=\s*[¥￥$]?\s*(\d+(?:\.\d{1,2})?)\s*元)$"
+)
+CN_GE_RULE_RE = re.compile(
+    r"^(?:(?:高于|超过|不低于|涨到|≥)\s*[¥￥$]?\s*(\d+(?:\.\d{1,2})?)\s*元?"
+    r"|[¥￥$]?\s*(\d+(?:\.\d{1,2})?)\s*元?\s*以上"
+    r"|>=\s*[¥￥$]?\s*(\d+(?:\.\d{1,2})?)\s*元)$"
+)
+DROP_RULE_RE = re.compile(r"^(?:drop\s*>=\s*|(?:降价?|跌|便宜)\s*)(\d+(?:\.\d+)?)\s*%$", re.IGNORECASE)
 
 SHORT_URL_HOSTS = (
     "3.cn", "u.jd.com", "m.tb.cn", "e.tb.cn", "s.click.taobao.com",
@@ -212,6 +222,7 @@ CAVEAT_RULES: tuple[tuple[str, str], ...] = (
     (r"拼单|万人团", "需拼单"),
     (r"百亿补贴", "百亿补贴"),
     (r"临期|效期至|清仓临期", "临期"),
+    (r"微瑕|瑕疵品?|B类瑕疵|轻微瑕疵", "微瑕"),
 )
 HIGH_FRICTION_CAVEATS = {"需多件", "需以旧换新", "需凑单满减"}
 
@@ -761,6 +772,12 @@ def validate_rule(rule: str) -> str:
     m_plain = PLAIN_NUM_RE.match(r)
     if m_plain:
         return f"<={m_plain.group(1)}"
+    m_cn_le = CN_LE_RULE_RE.match(r)
+    if m_cn_le:
+        return f"<={next(g for g in m_cn_le.groups() if g)}"
+    m_cn_ge = CN_GE_RULE_RE.match(r)
+    if m_cn_ge:
+        return f">={next(g for g in m_cn_ge.groups() if g)}"
     if STATIC_RULE_RE.match(r):
         return r
     m_drop = DROP_RULE_RE.match(r)
@@ -768,7 +785,7 @@ def validate_rule(rule: str) -> str:
         return f"drop>={m_drop.group(1)}%"
     if r.startswith("contains:") and r[len("contains:"):].strip():
         return r
-    raise ValueError(f"不支持的规则: {r!r}（可直接写目标价如 250，或 降10% / 史低 / 补货 / 降价）")
+    raise ValueError(f"不支持的规则: {r!r}（可直接写目标价如 250 / 低于250，或 降10% / 史低 / 补货 / 降价）")
 
 
 class HTMLTextExtractor(html.parser.HTMLParser):
@@ -1027,7 +1044,7 @@ def extract_slots(text: str) -> dict[str, set[str]]:
     return slots
 
 
-def _is_accessory_or_noise(raw_t: str, full_t: str, prod_hint_lower: str, check_compat: bool = True) -> bool:
+def _is_accessory_or_noise(raw_t: str, full_t: str, prod_hint_lower: str) -> bool:
     if any(w in raw_t and w not in prod_hint_lower for w in ACCESSORY_WORDS):
         return True
     raw_low = raw_t.lower()
@@ -1041,7 +1058,7 @@ def _is_accessory_or_noise(raw_t: str, full_t: str, prod_hint_lower: str, check_
         return True
     if ADULT_WEAR_QUERY_RE.search(prod_hint_lower) and not KIDS_QUERY_RE.search(prod_hint_lower) and KIDS_WEAR_CAND_RE.search(raw_t):
         return True
-    if check_compat and "适用" not in prod_hint_lower and "适配" not in prod_hint_lower and COMPAT_ACCESSORY_RE.search(raw_t):
+    if "适用" not in prod_hint_lower and "适配" not in prod_hint_lower and COMPAT_ACCESSORY_RE.search(raw_t):
         return True
     return False
 
@@ -2024,8 +2041,8 @@ def _make_feed_channel(
     }
 
 
-def _compact_json_item(item: dict[str, Any], drop_platform: bool = False, max_title_len: int = 0) -> dict[str, Any]:
-    """裁剪空字段与默认值以压缩给大模型的 JSON token 体积，保留全部有效数据。"""
+def _compact_json_item(item: dict[str, Any], drop_platform: bool = False) -> dict[str, Any]:
+    """裁剪空字段与默认值以压缩给大模型的 JSON token 体积，保留全部完整标题与有效数据。"""
     out: dict[str, Any] = {}
     for k, v in item.items():
         if drop_platform and k == "platform":
@@ -2040,10 +2057,19 @@ def _compact_json_item(item: dict[str, Any], drop_platform: bool = False, max_ti
             continue
         if v in ("", [], 0, None):
             continue
-        if max_title_len > 0 and k == "title" and isinstance(v, str) and len(v) > max_title_len:
-            v = v[: max_title_len - 1] + "…"
         out[k] = v
     return out
+
+
+def _compact_feed_keyword(name: str, must_kw: list[str], spec: str) -> str:
+    if must_kw:
+        base = " ".join(must_kw)
+        return f"{base} {spec}".strip() if spec and spec.lower() not in base.lower() else base
+    if len(name) > 14:
+        anchors = _extract_anchor_tokens(name)[:3]
+        if anchors:
+            return " ".join(anchors)
+    return name
 
 
 def cmd_check(args):
@@ -2099,7 +2125,8 @@ def cmd_check(args):
     primary_adapter = primary_res.get("resolved_adapter") or channels_to_check[0]["adapter"]
     # 仅人民币商品自动附加中文全网好价对比，外币页面保持独立展示不混算人民币
     if primary_adapter in ("commerce", "web") and primary_currency == "CNY" and name and not name.endswith("商品"):
-        feed_ch = _make_feed_channel(name, cfg, must_kw, excl_kw, spec, args.single_only)
+        feed_kw = _compact_feed_keyword(name, must_kw, spec)
+        feed_ch = _make_feed_channel(feed_kw, cfg, must_kw, excl_kw, spec, args.single_only)
         feed_res = fetch_channel_data(feed_ch, allow_fallback=False, read_only=True)
         if feed_res["ok"] and not feed_res.get("no_match") and feed_res.get("price_cents"):
             results_out.append({
@@ -2198,7 +2225,7 @@ def cmd_check(args):
 
 def _strip_search_noise_params(text: str, is_apparel: bool) -> str:
     s = re.sub(
-        r"(?:预算不限|预算\s*\d+(?:\s*[-~–]\s*\d+)?\s*(?:元|块)?(?:以?内|以下|左右)?|\d+\s*[-~–]\s*\d+\s*(?:元|块)?|\d+(?:\.\d+)?\s*(?:元|块)?\s*(?:以?内|以下|左右|预算)|\d{2,5}\s*(?:元|块))",
+        r"(?:预算不限|预算\s*\d+(?:\s*[-~–]\s*\d+)?\s*(?:元|块)?(?:以?内|以下|左右)?(?![\u4e00-\u9fff])|\d+\s*[-~–]\s*\d+\s*(?:元|块)|\d+(?:\.\d+)?\s*(?:元|块)?\s*(?:以内|以下|左右|预算)(?![\u4e00-\u9fff])|\d+(?:\.\d+)?(?:元|块)?内(?![\u4e00-\u9fff])|\d{2,5}\s*(?:元|块))",
         " ",
         text or "",
         flags=re.IGNORECASE,
@@ -2224,14 +2251,11 @@ def _filter_search_items(
     spec_hint: str,
     single_only: bool,
 ) -> list[dict[str, Any]]:
+    """搜品客户端薄过滤：网关已执行客观硬底线，此处仅应用用户显式传入的 --must/--exclude/--spec/--single-only 与门槛标注。"""
     raw_all = f"{keyword} {' '.join(must_keywords)} {spec_hint}"
     is_apparel = bool(ADULT_WEAR_QUERY_RE.search(raw_all) or KIDS_QUERY_RE.search(raw_all))
-    clean_kw = _strip_search_noise_params(keyword, is_apparel)
     clean_spec = _strip_search_noise_params(spec_hint, is_apparel)
-    query_all = f"{clean_kw} {' '.join(must_keywords)} {clean_spec}"
-    prod_hint = query_all.lower()
     extra_excludes = [x.lower() for x in exclude_keywords if x]
-    q_slots = extract_slots(query_all)
     specs = _extract_spec_tokens(clean_spec) if clean_spec else []
     out: list[dict[str, Any]] = []
     for it in items:
@@ -2242,14 +2266,10 @@ def _filter_search_items(
         tl = title.lower()
         if any(w in tl for w in extra_excludes):
             continue
-        if _is_accessory_or_noise(title, title, prod_hint, check_compat=False):
-            continue
         match_meta = f"{match_t} {it.get('brand', '')} {it.get('shop', '')}"
         if must_keywords and not _matches_must(match_meta, must_keywords):
             continue
         if specs and not _matches_specs(match_t, specs, allow_missing_size=True):
-            continue
-        if any(re.fullmatch(r"[a-z0-9._-]+", m) and not _token_in_text(m, match_t) for m in q_slots["models"]):
             continue
         caveats = list(it.get("caveats") or [])
         for c in extract_caveats(f"{title} {it.get('shop', '')}"):
@@ -2266,18 +2286,22 @@ def _filter_search_items(
 def _fetch_gateway_search(
     keyword: str,
     cfg: dict[str, Any],
-    limit: int = 4,
+    limit: int = 8,
     platforms: str = "taobao,jd,pdd,smzdm",
     must_keywords: list[str] | None = None,
     exclude_keywords: list[str] | None = None,
     spec_hint: str = "",
     single_only: bool = False,
     read_only: bool = True,
+    page: int = 1,
 ) -> dict[str, Any] | None:
     gw_base = (cfg.get("gateway_base") or DEFAULT_GATEWAY_BASE).strip().rstrip("/")
     if not gw_base:
         return None
-    qs = urllib.parse.urlencode({"keyword": keyword, "limit": str(max(1, min(5, limit))), "platforms": platforms})
+    q_params: dict[str, str] = {"keyword": keyword, "limit": str(max(1, min(10, limit))), "platforms": platforms}
+    if page > 1:
+        q_params["page"] = str(max(1, min(5, page)))
+    qs = urllib.parse.urlencode(q_params)
     url = f"{gw_base}/v1/search?{qs}"
     hdrs: dict[str, str] = {}
     cid = get_client_id(create_db=not read_only)
@@ -2307,13 +2331,16 @@ def _fetch_gateway_search(
                 d_entry["kept"] = len(kept_arr)
                 d_entry["cli_drop"] = cli_dropped
             diag_out[pk] = d_entry
-        return {
+        out_res: dict[str, Any] = {
             "keyword": keyword,
             "cached": bool(data.get("cached")),
             "platforms": filtered,
             "diag": diag_out,
             "errors": data.get("errors") or {},
         }
+        if page > 1:
+            out_res["page"] = page
+        return out_res
     except Exception:
         return None
 
@@ -2325,13 +2352,14 @@ def cmd_search(args):
     must_kw = parse_csv_tokens(args.must)
     excl_kw = parse_csv_tokens(args.exclude)
     spec = (args.spec or "").strip()
-    limit = max(1, min(5, int(args.limit or 4)))
+    limit = max(1, min(10, int(args.limit or 8)))
+    page = max(1, min(5, int(getattr(args, "page", 1) or 1)))
     plats = (args.platforms or "taobao,jd,pdd,smzdm").strip().lower()
 
     res = _fetch_gateway_search(
         kw, cfg, limit=limit, platforms=plats,
         must_keywords=must_kw, exclude_keywords=excl_kw, spec_hint=spec,
-        single_only=args.single_only, read_only=True,
+        single_only=args.single_only, read_only=True, page=page,
     )
     if res is None:
         # 兼容未升级 /v1/search 的旧网关：回落到全网好价
@@ -2355,10 +2383,12 @@ def cmd_search(args):
             "ok": total_hits > 0,
             "keyword": res["keyword"],
             "platforms": {
-                pk: [_compact_json_item(it, drop_platform=True, max_title_len=42) for it in arr]
+                pk: [_compact_json_item(it, drop_platform=True) for it in arr]
                 for pk, arr in res["platforms"].items()
             },
         }
+        if page > 1:
+            compact_out["page"] = page
         if res.get("diag"):
             compact_out["diag"] = res["diag"]
         if res.get("cached"):
@@ -2398,6 +2428,7 @@ def cmd_search(args):
                 brand_shop = b_str or s_str
             head = f"【{brand_shop}】" if brand_shop else ""
             cav_s = f"（{'/'.join(it['caveats'])}）" if it.get("caveats") else "（直购/无特殊门槛）"
+            flag_s = f" [{'/'.join(it['flags'])}]" if it.get("flags") else ""
             meta_parts = []
             if it.get("comments"):
                 meta_parts.append(f"{it['comments']}评")
@@ -2412,7 +2443,7 @@ def cmd_search(args):
                 meta_parts.append("/".join(it["tags"][:2]))
             meta_s = f" | {' · '.join(meta_parts)}" if meta_parts else ""
             link_s = f" | {it['link']}" if it.get("link") else ""
-            print(f"{idx}. {head}{it['title'][:60]}")
+            print(f"{idx}. {head}{it['title'][:60]}{flag_s}")
             print(f"   {sym}{it['price']}{cav_s}{meta_s}{link_s}")
 
 
@@ -2628,7 +2659,7 @@ def cmd_quick(args):
     primary_currency = str(res.get("currency") or "CNY").upper()
     # 外币页面不混挂中文人民币全网好价
     if not args.no_dual and primary_adapter in ("commerce", "web") and primary_currency == "CNY" and name and not name.endswith("商品"):
-        feed_ch = _make_feed_channel(name, cfg, must_kw, excl_kw, spec, args.single_only)
+        feed_ch = _make_feed_channel(_compact_feed_keyword(name, must_kw, spec), cfg, must_kw, excl_kw, spec, args.single_only)
         feed_res = fetch_channel_data(feed_ch, allow_fallback=False, read_only=args.dry_run)
         if feed_res["ok"] and not feed_res.get("no_match") and feed_res.get("status") != 304:
             valid_pairs.append((feed_ch, feed_res))
@@ -3247,7 +3278,8 @@ def build_parser() -> argparse.ArgumentParser:
     p_srch.add_argument("--must", default="", help="必含关键词（逗号分隔）")
     p_srch.add_argument("--exclude", default="", help="排除关键词（逗号分隔）")
     p_srch.add_argument("--spec", default="", help="核心规格（如 256G、L码）")
-    p_srch.add_argument("--limit", type=int, default=4, help="每个平台返回条数（1-5，默认4）")
+    p_srch.add_argument("--limit", type=int, default=8, help="每个平台返回条数（1-10，默认8）")
+    p_srch.add_argument("--page", type=int, default=1, help="页码（1-5，默认1，用户要求换一批时可传2）")
     p_srch.add_argument("--platforms", default="taobao,jd,pdd,smzdm", help="逗号分隔平台列表")
     p_srch.add_argument("--single-only", action="store_true", help="排除需多件/拍多件才能享受的凑单价")
     p_srch.add_argument("--json", action="store_true")
@@ -3358,7 +3390,14 @@ def build_parser() -> argparse.ArgumentParser:
 
 def main():
     args = build_parser().parse_args()
-    args.func(args)
+    try:
+        args.func(args)
+    except ValueError as e:
+        if getattr(args, "json", False):
+            print(json.dumps({"ok": False, "error": str(e)}, ensure_ascii=False))
+        else:
+            print(f"ERROR: {e}", file=sys.stderr)
+        sys.exit(1)
 
 
 if __name__ == "__main__":

@@ -80,7 +80,7 @@ def start_mock_server(state: MockGatewayState):
                         "keyword": "灰色连帽卫衣 薄款",
                         "cached": False,
                         "platforms": {
-                            "taobao": [{"platform": "taobao", "cat": "卫衣/绒衫", "title": "灰色连帽卫衣春秋薄款超长SEO堆砌测试标题用来验证四十二字截断逻辑是否正常生效并且附带多余热搜尾词", "brand": "森马", "shop": "森马官方旗舰店", "price": 99.0, "origin_price": 129.0, "currency": "CNY", "caveats": ["需领券"], "sales": "3200", "comments": 0, "good_rate": "", "rating": "4.9", "tags": ["天猫"], "link": "https://uland.taobao.com/item/edetail?id=AAA-1", "resolved_query": "AAA-1"}],
+                            "taobao": [{"platform": "taobao", "cat": "卫衣/绒衫", "title": "灰色连帽卫衣春秋薄款超长SEO堆砌测试标题用来验证完整标题无损透传逻辑是否正常生效 尾部规格12支/盒", "brand": "森马", "shop": "森马官方旗舰店", "price": 99.0, "origin_price": 129.0, "currency": "CNY", "caveats": ["需领券"], "flags": ["疑似配件"], "sales": "3200", "comments": 0, "good_rate": "", "rating": "4.9", "tags": ["天猫"], "link": "https://uland.taobao.com/item/edetail?id=AAA-1", "resolved_query": "AAA-1"}],
                             "jd": [{"platform": "jd", "cat": "男装/男士卫衣", "title": "灰色连帽卫衣薄款宽松", "brand": "ICH MODE", "shop": "ICH MODE京东自营专区", "price": 136.8, "origin_price": 159.0, "currency": "CNY", "caveats": [], "sales": "30天销36", "comments": 1000, "good_rate": "98%", "rating": "4.9", "tags": ["京东自营"], "link": "https://jingfen.jd.com/detail/TEST_1.html", "resolved_query": "AAAABBBBCCCCDDDD_TEST1111"}],
                             "pdd": [{"platform": "pdd", "cat": "男装", "title": "春秋薄款灰色连帽卫衣", "brand": "斑氏", "shop": "斑氏男装店", "price": 29.9, "origin_price": 42.0, "currency": "CNY", "caveats": ["拼团价"], "sales": "1.5万+", "comments": 0, "good_rate": "", "rating": "描述高/服务高", "tags": ["百亿补贴"], "link": "https://mobile.yangkeduo.com/goods.html?goods_id=75048887378", "resolved_query": "E9_TEST_SIGN_11111111"}],
                             "smzdm": [],
@@ -587,11 +587,21 @@ class PradarEndToEndTests(unittest.TestCase):
         self.assertTrue(data["ok"])
         self.assertEqual(len(data["platforms"]["taobao"]), 1)
         self.assertEqual(data["platforms"]["taobao"][0]["cat"], "卫衣/绒衫")
-        self.assertLessEqual(len(data["platforms"]["taobao"][0]["title"]), 42)
-        self.assertTrue(data["platforms"]["taobao"][0]["title"].endswith("…"))
+        self.assertEqual(data["platforms"]["taobao"][0]["flags"], ["疑似配件"])
+        self.assertNotIn("…", data["platforms"]["taobao"][0]["title"])
+        self.assertIn("完整标题无损透传", data["platforms"]["taobao"][0]["title"])
+        self.assertIn("12支/盒", data["platforms"]["taobao"][0]["title"])
         self.assertEqual(data["diag"]["smzdm"], {"raw": 0, "kept": 0})
         self.assertEqual(len(data["platforms"]["jd"]), 1)
         self.assertEqual(len(data["platforms"]["pdd"]), 1)
+
+        # --page 2 echoes page cleanly in JSON output
+        r_p2 = subprocess.run(
+            [sys.executable, "-B", str(PRADAR_PATH), "search", "灰色连帽卫衣 薄款", "--page", "2", "--json"],
+            capture_output=True, text=True, env=env, check=False,
+        )
+        self.assertEqual(r_p2.returncode, 0, r_p2.stderr)
+        self.assertEqual(json.loads(r_p2.stdout)["page"], 2)
 
         # Strict --must filtering surfaces cli_drop in diag so agent knows gateway had hits
         r_drop = subprocess.run(
@@ -631,7 +641,8 @@ class PradarEndToEndTests(unittest.TestCase):
             "https://item.taobao.com/item.htm?id=745612345678",
         )
 
-        # 2. single_only filters 需多件; 奶蛙抱枕60cm & 1000以内 don't create bogus models; inner-pot accessory rejected
+        # 2. Thin client filter honors explicit --single-only / --must / --exclude / --spec and enriches caveats,
+        #    while NEVER mis-killing phone cases (保护套/支架) or Switch consoles (Joy-Con手柄) passed by the gateway!
         items = [
             {"title": "拍2件 趴款奶蛙抱枕", "price": 19.9, "caveats": ["需多件"]},
             {"title": "趴款奶蛙抱枕 毛绒公仔", "price": 23.77, "caveats": []},
@@ -640,39 +651,42 @@ class PradarEndToEndTests(unittest.TestCase):
         self.assertEqual(len(got), 1)
         self.assertEqual(got[0]["price"], 23.77)
 
-        hp = mod._filter_search_items([{"title": "索尼头戴式降噪耳机", "price": 899, "caveats": []}], "1000以内 降噪耳机", [], [], "", False)
-        self.assertEqual(len(hp), 1)
-
-        pot = mod._filter_search_items(
+        cases = mod._filter_search_items(
             [
-                {"title": "超莲适用于先科三角牌电饭煲4L内胆不粘锅", "price": 36.8, "caveats": []},
-                {"title": "九阳家用电饭煲4升", "price": 158.99, "caveats": []},
+                {"title": "弘卓适用iPhone16Pro手机壳苹果16pro磁吸手机壳透明保护套带支架防摔", "price": 48.0, "caveats": []},
+                {"title": "品胜适用苹果18Promax手机壳iphone17防摔16Pro磁吸外壳", "price": 28.48, "caveats": []},
             ],
-            "电饭煲4L", [], [], "4L", False,
+            "iPhone 16 Pro 磁吸手机壳", [], [], "", False,
         )
-        self.assertEqual([x["price"] for x in pot], [158.99])
+        self.assertEqual(len(cases), 2)
 
-        # 2b. Adult apparel blocks kids wear; 临期 shop emits caveat; 20000毫安 matches 20000mAh / 2万毫安
-        sun = mod._filter_search_items(
+        sw = mod._filter_search_items(
+            [{"title": "Nintendo Switch OLED 游戏机港版彩色Joy-Con手柄任天堂掌机", "price": 2450.0, "caveats": []}],
+            "任天堂 Switch OLED", [], [], "", False,
+        )
+        self.assertEqual(len(sw), 1)
+
+        # Caveat enrichment (临期 / 微瑕) and unit equivalence remain intact
+        cav_items = mod._filter_search_items(
             [
-                {"title": "嘟嘟家儿童防晒衣女童薄款UPF50+", "price": 39.9, "caveats": []},
                 {"title": "木林森防晒衣女薄款UPF50+", "price": 99.0, "shop": "临期清仓专区", "caveats": []},
+                {"title": "茅台飞天53度500ml【B类瑕疵喝品】", "price": 1666.0, "shop": "微瑕名酒自营", "caveats": []},
             ],
-            "防晒衣 女 薄款 UPF50+", [], [], "", False,
+            "防晒衣", [], [], "", False,
         )
-        self.assertEqual([x["price"] for x in sun], [99.0])
-        self.assertIn("临期", sun[0]["caveats"])
+        self.assertIn("临期", cav_items[0]["caveats"])
+        self.assertIn("微瑕", cav_items[1]["caveats"])
         self.assertTrue(mod._token_in_text("20000毫安", "Anker安克充电宝20000mAh"))
         self.assertTrue(mod._token_in_text("20000毫安", "Anker安克充电宝2万毫安"))
 
-        # 2c. Apparel height/weight (170cm 55kg / 170/55 / S/M) never kills clothing search even when passed in --spec
+        # Apparel height/weight (170cm 55kg / 170/55 / S/M) never kills clothing search even when passed in --spec
         down = mod._filter_search_items(
             [{"title": "森马长款轻薄90白鸭绒羽绒服女冬", "price": 219.0, "caveats": []}],
             "长款轻薄羽绒服 170cm 55kg", [], [], "170cm 55kg S/M", False,
         )
         self.assertEqual(len(down), 1)
 
-        # 2d. Official powerbank ("适用苹果") & AirPods ("适用iPhone") pass interactive search filter (not killed by COMPAT_ACCESSORY_RE)
+        # Official powerbank ("适用苹果") & AirPods ("适用iPhone") pass interactive search filter
         anker = mod._filter_search_items(
             [{"title": "Anker安克自带线充电宝20000毫安45W快充适用苹果华为", "shop": "Anker安克官方旗舰店", "price": 133.44, "caveats": []}],
             "安克 充电宝 20000毫安", ["安克"], [], "", False,
@@ -683,6 +697,20 @@ class PradarEndToEndTests(unittest.TestCase):
             "苹果 蓝牙耳机", [], [], "", False,
         )
         self.assertEqual([x["price"] for x in airpods], [999.0])
+
+        # 2e. Natural Chinese rules & structured JSON error (never raw Traceback) & compact feed keyword
+        self.assertEqual(mod._strip_search_noise_params("6000 内存条", False), "6000 内存条")
+        self.assertEqual(mod.validate_rule("低于100"), "<=100")
+        self.assertEqual(mod.validate_rule("140元以下"), "<=140")
+        self.assertEqual(mod.validate_rule("≤199.5"), "<=199.5")
+        self.assertEqual(mod.validate_rule("跌10%"), "drop>=10%")
+        self.assertEqual(mod._compact_feed_keyword("苏泊尔（SUPOR）星星石不粘炒锅酷石系", ["苏泊尔", "不粘锅"], "32cm"), "苏泊尔 不粘锅 32cm")
+        r_bad_rule = self.run_cli("quick", "索尼 WH-1000XM5", "随便乱写规则", "--dry-run", "--json")
+        self.assertEqual(r_bad_rule.returncode, 1)
+        self.assertNotIn("Traceback", r_bad_rule.stderr)
+        bad_json = json.loads(r_bad_rule.stdout)
+        self.assertEqual(bad_json["ok"], False)
+        self.assertIn("不支持的规则", bad_json["error"])
 
         # 3. stage + watch --candidate with raw resolved_query preserves commerce adapter
         st = self.run_cli(
