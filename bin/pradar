@@ -1027,7 +1027,7 @@ def extract_slots(text: str) -> dict[str, set[str]]:
     return slots
 
 
-def _is_accessory_or_noise(raw_t: str, full_t: str, prod_hint_lower: str) -> bool:
+def _is_accessory_or_noise(raw_t: str, full_t: str, prod_hint_lower: str, check_compat: bool = True) -> bool:
     if any(w in raw_t and w not in prod_hint_lower for w in ACCESSORY_WORDS):
         return True
     raw_low = raw_t.lower()
@@ -1041,7 +1041,7 @@ def _is_accessory_or_noise(raw_t: str, full_t: str, prod_hint_lower: str) -> boo
         return True
     if ADULT_WEAR_QUERY_RE.search(prod_hint_lower) and not KIDS_QUERY_RE.search(prod_hint_lower) and KIDS_WEAR_CAND_RE.search(raw_t):
         return True
-    if "适用" not in prod_hint_lower and "适配" not in prod_hint_lower and COMPAT_ACCESSORY_RE.search(raw_t):
+    if check_compat and "适用" not in prod_hint_lower and "适配" not in prod_hint_lower and COMPAT_ACCESSORY_RE.search(raw_t):
         return True
     return False
 
@@ -2024,7 +2024,7 @@ def _make_feed_channel(
     }
 
 
-def _compact_json_item(item: dict[str, Any], drop_platform: bool = False) -> dict[str, Any]:
+def _compact_json_item(item: dict[str, Any], drop_platform: bool = False, max_title_len: int = 0) -> dict[str, Any]:
     """裁剪空字段与默认值以压缩给大模型的 JSON token 体积，保留全部有效数据。"""
     out: dict[str, Any] = {}
     for k, v in item.items():
@@ -2040,6 +2040,8 @@ def _compact_json_item(item: dict[str, Any], drop_platform: bool = False) -> dic
             continue
         if v in ("", [], 0, None):
             continue
+        if max_title_len > 0 and k == "title" and isinstance(v, str) and len(v) > max_title_len:
+            v = v[: max_title_len - 1] + "…"
         out[k] = v
     return out
 
@@ -2240,9 +2242,10 @@ def _filter_search_items(
         tl = title.lower()
         if any(w in tl for w in extra_excludes):
             continue
-        if _is_accessory_or_noise(title, title, prod_hint):
+        if _is_accessory_or_noise(title, title, prod_hint, check_compat=False):
             continue
-        if must_keywords and not _matches_must(match_t, must_keywords):
+        match_meta = f"{match_t} {it.get('brand', '')} {it.get('shop', '')}"
+        if must_keywords and not _matches_must(match_meta, must_keywords):
             continue
         if specs and not _matches_specs(match_t, specs, allow_missing_size=True):
             continue
@@ -2263,7 +2266,7 @@ def _filter_search_items(
 def _fetch_gateway_search(
     keyword: str,
     cfg: dict[str, Any],
-    limit: int = 3,
+    limit: int = 4,
     platforms: str = "taobao,jd,pdd,smzdm",
     must_keywords: list[str] | None = None,
     exclude_keywords: list[str] | None = None,
@@ -2288,17 +2291,27 @@ def _fetch_gateway_search(
         data = json.loads(body)
         if data.get("code") != 0 or not isinstance(data.get("platforms"), dict):
             return None
+        raw_diag = data.get("diag") if isinstance(data.get("diag"), dict) else {}
+        diag_out: dict[str, Any] = {}
         filtered: dict[str, list[dict[str, Any]]] = {}
         for pk, arr in data["platforms"].items():
             if not isinstance(arr, list):
                 continue
-            filtered[pk] = _filter_search_items(
+            kept_arr = _filter_search_items(
                 arr, keyword, must_keywords or [], exclude_keywords or [], spec_hint, single_only
             )
+            filtered[pk] = kept_arr
+            d_entry = dict(raw_diag[pk]) if isinstance(raw_diag.get(pk), dict) else {"raw": len(arr), "kept": len(arr)}
+            cli_dropped = len(arr) - len(kept_arr)
+            if cli_dropped > 0:
+                d_entry["kept"] = len(kept_arr)
+                d_entry["cli_drop"] = cli_dropped
+            diag_out[pk] = d_entry
         return {
             "keyword": keyword,
             "cached": bool(data.get("cached")),
             "platforms": filtered,
+            "diag": diag_out,
             "errors": data.get("errors") or {},
         }
     except Exception:
@@ -2312,7 +2325,7 @@ def cmd_search(args):
     must_kw = parse_csv_tokens(args.must)
     excl_kw = parse_csv_tokens(args.exclude)
     spec = (args.spec or "").strip()
-    limit = max(1, min(5, int(args.limit or 3)))
+    limit = max(1, min(5, int(args.limit or 4)))
     plats = (args.platforms or "taobao,jd,pdd,smzdm").strip().lower()
 
     res = _fetch_gateway_search(
@@ -2334,15 +2347,20 @@ def cmd_search(args):
                 "caveats": fr.get("caveats") or [],
                 "link": fr.get("link", ""),
             })
-        res = {"keyword": kw, "cached": False, "platforms": {"smzdm": smzdm_items}, "errors": {}}
+        res = {"keyword": kw, "cached": False, "platforms": {"smzdm": smzdm_items}, "diag": {}, "errors": {}}
 
     total_hits = sum(len(v) for v in res["platforms"].values())
     if args.json:
         compact_out: dict[str, Any] = {
             "ok": total_hits > 0,
             "keyword": res["keyword"],
-            "platforms": {pk: [_compact_json_item(it, drop_platform=True) for it in arr] for pk, arr in res["platforms"].items()},
+            "platforms": {
+                pk: [_compact_json_item(it, drop_platform=True, max_title_len=42) for it in arr]
+                for pk, arr in res["platforms"].items()
+            },
         }
+        if res.get("diag"):
+            compact_out["diag"] = res["diag"]
         if res.get("cached"):
             compact_out["cached"] = True
         if res.get("errors"):
@@ -2353,7 +2371,8 @@ def cmd_search(args):
         return
 
     if total_hits == 0:
-        print(f"SEARCH_EMPTY: 未在各平台找到符合规格的「{kw}」（可放宽关键词或检查规格拼写）", file=sys.stderr)
+        diag_note = f" | diag={json.dumps(res['diag'], ensure_ascii=False, separators=(',', ':'))}" if res.get("diag") else ""
+        print(f"SEARCH_EMPTY: 未在各平台找到符合规格的「{kw}」（可放宽关键词或检查规格拼写）{diag_note}", file=sys.stderr)
         sys.exit(1)
 
     labels = [
@@ -3228,7 +3247,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_srch.add_argument("--must", default="", help="必含关键词（逗号分隔）")
     p_srch.add_argument("--exclude", default="", help="排除关键词（逗号分隔）")
     p_srch.add_argument("--spec", default="", help="核心规格（如 256G、L码）")
-    p_srch.add_argument("--limit", type=int, default=3, help="每个平台返回条数（1-5，默认3）")
+    p_srch.add_argument("--limit", type=int, default=4, help="每个平台返回条数（1-5，默认4）")
     p_srch.add_argument("--platforms", default="taobao,jd,pdd,smzdm", help="逗号分隔平台列表")
     p_srch.add_argument("--single-only", action="store_true", help="排除需多件/拍多件才能享受的凑单价")
     p_srch.add_argument("--json", action="store_true")

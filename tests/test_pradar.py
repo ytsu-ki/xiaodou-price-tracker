@@ -80,10 +80,16 @@ def start_mock_server(state: MockGatewayState):
                         "keyword": "灰色连帽卫衣 薄款",
                         "cached": False,
                         "platforms": {
-                            "taobao": [{"platform": "taobao", "title": "灰色连帽卫衣春秋薄款", "brand": "森马", "shop": "森马官方旗舰店", "price": 99.0, "origin_price": 129.0, "currency": "CNY", "caveats": ["需领券"], "sales": "3200", "comments": 0, "good_rate": "", "rating": "4.9", "tags": ["天猫"], "link": "https://uland.taobao.com/item/edetail?id=AAA-1", "resolved_query": "AAA-1"}],
-                            "jd": [{"platform": "jd", "title": "灰色连帽卫衣薄款宽松", "brand": "ICH MODE", "shop": "ICH MODE京东自营专区", "price": 136.8, "origin_price": 159.0, "currency": "CNY", "caveats": [], "sales": "30天销36", "comments": 1000, "good_rate": "98%", "rating": "4.9", "tags": ["京东自营"], "link": "https://jingfen.jd.com/detail/TEST_1.html", "resolved_query": "AAAABBBBCCCCDDDD_TEST1111"}],
-                            "pdd": [{"platform": "pdd", "title": "春秋薄款灰色连帽卫衣", "brand": "斑氏", "shop": "斑氏男装店", "price": 29.9, "origin_price": 42.0, "currency": "CNY", "caveats": ["拼团价"], "sales": "1.5万+", "comments": 0, "good_rate": "", "rating": "描述高/服务高", "tags": ["百亿补贴"], "link": "https://mobile.yangkeduo.com/goods.html?goods_id=75048887378", "resolved_query": "E9_TEST_SIGN_11111111"}],
+                            "taobao": [{"platform": "taobao", "cat": "卫衣/绒衫", "title": "灰色连帽卫衣春秋薄款超长SEO堆砌测试标题用来验证四十二字截断逻辑是否正常生效并且附带多余热搜尾词", "brand": "森马", "shop": "森马官方旗舰店", "price": 99.0, "origin_price": 129.0, "currency": "CNY", "caveats": ["需领券"], "sales": "3200", "comments": 0, "good_rate": "", "rating": "4.9", "tags": ["天猫"], "link": "https://uland.taobao.com/item/edetail?id=AAA-1", "resolved_query": "AAA-1"}],
+                            "jd": [{"platform": "jd", "cat": "男装/男士卫衣", "title": "灰色连帽卫衣薄款宽松", "brand": "ICH MODE", "shop": "ICH MODE京东自营专区", "price": 136.8, "origin_price": 159.0, "currency": "CNY", "caveats": [], "sales": "30天销36", "comments": 1000, "good_rate": "98%", "rating": "4.9", "tags": ["京东自营"], "link": "https://jingfen.jd.com/detail/TEST_1.html", "resolved_query": "AAAABBBBCCCCDDDD_TEST1111"}],
+                            "pdd": [{"platform": "pdd", "cat": "男装", "title": "春秋薄款灰色连帽卫衣", "brand": "斑氏", "shop": "斑氏男装店", "price": 29.9, "origin_price": 42.0, "currency": "CNY", "caveats": ["拼团价"], "sales": "1.5万+", "comments": 0, "good_rate": "", "rating": "描述高/服务高", "tags": ["百亿补贴"], "link": "https://mobile.yangkeduo.com/goods.html?goods_id=75048887378", "resolved_query": "E9_TEST_SIGN_11111111"}],
                             "smzdm": [],
+                        },
+                        "diag": {
+                            "taobao": {"raw": 12, "kept": 1},
+                            "jd": {"raw": 20, "kept": 1},
+                            "pdd": {"raw": 12, "kept": 1},
+                            "smzdm": {"raw": 0, "kept": 0},
                         },
                         "errors": {},
                     },
@@ -580,8 +586,22 @@ class PradarEndToEndTests(unittest.TestCase):
         data = json.loads(r_json.stdout)
         self.assertTrue(data["ok"])
         self.assertEqual(len(data["platforms"]["taobao"]), 1)
+        self.assertEqual(data["platforms"]["taobao"][0]["cat"], "卫衣/绒衫")
+        self.assertLessEqual(len(data["platforms"]["taobao"][0]["title"]), 42)
+        self.assertTrue(data["platforms"]["taobao"][0]["title"].endswith("…"))
+        self.assertEqual(data["diag"]["smzdm"], {"raw": 0, "kept": 0})
         self.assertEqual(len(data["platforms"]["jd"]), 1)
         self.assertEqual(len(data["platforms"]["pdd"]), 1)
+
+        # Strict --must filtering surfaces cli_drop in diag so agent knows gateway had hits
+        r_drop = subprocess.run(
+            [sys.executable, "-B", str(PRADAR_PATH), "search", "灰色连帽卫衣 薄款", "--must", "不存在品牌", "--json"],
+            capture_output=True, text=True, env=env, check=False,
+        )
+        self.assertEqual(r_drop.returncode, 1)
+        drop_data = json.loads(r_drop.stdout)
+        self.assertEqual(drop_data["diag"]["taobao"]["cli_drop"], 1)
+        self.assertEqual(drop_data["diag"]["taobao"]["kept"], 0)
         r_txt = subprocess.run(
             [sys.executable, "-B", str(PRADAR_PATH), "search", "灰色连帽卫衣 薄款"],
             capture_output=True, text=True, env=env, check=False,
@@ -651,6 +671,18 @@ class PradarEndToEndTests(unittest.TestCase):
             "长款轻薄羽绒服 170cm 55kg", [], [], "170cm 55kg S/M", False,
         )
         self.assertEqual(len(down), 1)
+
+        # 2d. Official powerbank ("适用苹果") & AirPods ("适用iPhone") pass interactive search filter (not killed by COMPAT_ACCESSORY_RE)
+        anker = mod._filter_search_items(
+            [{"title": "Anker安克自带线充电宝20000毫安45W快充适用苹果华为", "shop": "Anker安克官方旗舰店", "price": 133.44, "caveats": []}],
+            "安克 充电宝 20000毫安", ["安克"], [], "", False,
+        )
+        self.assertEqual([x["price"] for x in anker], [133.44])
+        airpods = mod._filter_search_items(
+            [{"title": "Apple/苹果 AirPods 5（支持主动降噪）蓝牙耳机 适用iPhone", "shop": "Apple产品京东自营旗舰店", "price": 999.0, "caveats": []}],
+            "苹果 蓝牙耳机", [], [], "", False,
+        )
+        self.assertEqual([x["price"] for x in airpods], [999.0])
 
         # 3. stage + watch --candidate with raw resolved_query preserves commerce adapter
         st = self.run_cli(
