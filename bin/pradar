@@ -2194,6 +2194,26 @@ def cmd_check(args):
         print(f"  历史参考（{stale_ref['age_days']}天前）：{sym}{stale_ref['price']} | {stale_ref['title'][:50]}")
 
 
+def _strip_search_noise_params(text: str, is_apparel: bool) -> str:
+    s = re.sub(
+        r"(?:预算不限|预算\s*\d+(?:\s*[-~–]\s*\d+)?\s*(?:元|块)?(?:以?内|以下|左右)?|\d+\s*[-~–]\s*\d+\s*(?:元|块)?|\d+(?:\.\d+)?\s*(?:元|块)?\s*(?:以?内|以下|左右|预算)|\d{2,5}\s*(?:元|块))",
+        " ",
+        text or "",
+        flags=re.IGNORECASE,
+    )
+    if is_apparel:
+        s = re.sub(
+            r"(?<!\d)1[4-9]\d\s*[/\\\-~]\s*\d{2,3}(?:\s*(?:kg|公斤|斤))?(?![a-z0-9])"
+            r"|(?<!\d)(?:[3-9]\d|1[0-5]\d)\s*(?:kg|公斤)(?![a-z])"
+            r"|(?<!\d)(?:[6-9]\d|[12]\d\d)\s*斤"
+            r"|(?<![a-z0-9])(?:xxxl|xxl|2xl|3xl|xl|xs|[sml])(?:\s*[/\\\-]\s*(?:xxxl|xxl|2xl|3xl|xl|xs|[sml]))*(?![a-z0-9]|码)",
+            " ",
+            s,
+            flags=re.IGNORECASE,
+        )
+    return re.sub(r"\s+", " ", s).strip()
+
+
 def _filter_search_items(
     items: list[dict[str, Any]],
     keyword: str,
@@ -2202,17 +2222,15 @@ def _filter_search_items(
     spec_hint: str,
     single_only: bool,
 ) -> list[dict[str, Any]]:
-    clean_kw = re.sub(
-        r"(?:预算不限|预算\s*\d+(?:\s*[-~–]\s*\d+)?\s*(?:元|块)?(?:以?内|以下|左右)?|\d+\s*[-~–]\s*\d+\s*(?:元|块)?|\d+(?:\.\d+)?\s*(?:元|块)?\s*(?:以?内|以下|左右|预算)|\d{2,5}\s*(?:元|块))",
-        " ",
-        keyword or "",
-        flags=re.IGNORECASE,
-    )
-    query_all = f"{clean_kw} {' '.join(must_keywords)} {spec_hint}"
+    raw_all = f"{keyword} {' '.join(must_keywords)} {spec_hint}"
+    is_apparel = bool(ADULT_WEAR_QUERY_RE.search(raw_all) or KIDS_QUERY_RE.search(raw_all))
+    clean_kw = _strip_search_noise_params(keyword, is_apparel)
+    clean_spec = _strip_search_noise_params(spec_hint, is_apparel)
+    query_all = f"{clean_kw} {' '.join(must_keywords)} {clean_spec}"
     prod_hint = query_all.lower()
     extra_excludes = [x.lower() for x in exclude_keywords if x]
     q_slots = extract_slots(query_all)
-    specs = _extract_spec_tokens(spec_hint) if spec_hint else []
+    specs = _extract_spec_tokens(clean_spec) if clean_spec else []
     out: list[dict[str, Any]] = []
     for it in items:
         title = str(it.get("title") or "").strip()

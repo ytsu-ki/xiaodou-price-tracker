@@ -1549,20 +1549,26 @@ const CORE_SYNONYMS_JS = {
   抽纸: ["抽纸", "纸巾", "面巾纸"],
 };
 
-function stripBudgetPhrases(text) {
-  return String(text || "").replace(BUDGET_PHRASE_RE, " ").replace(/\s+/g, " ").trim();
+const APPAREL_BODY_STAT_RE = /(?<!\d)1[4-9]\d\s*[/\\\-~]\s*\d{2,3}(?:\s*(?:kg|公斤|斤))?(?![a-z0-9])|(?<!\d)(?:[3-9]\d|1[0-5]\d)\s*(?:kg|公斤)(?![a-z])|(?<!\d)(?:[6-9]\d|[12]\d\d)\s*斤|(?<![a-z0-9])(?:xxxl|xxl|2xl|3xl|xl|xs|[sml])(?:\s*[/\\\-]\s*(?:xxxl|xxl|2xl|3xl|xl|xs|[sml]))*(?![a-z0-9]|码)/gi;
+
+function stripSearchNoiseParams(text) {
+  let s = String(text || "").replace(BUDGET_PHRASE_RE, " ");
+  if (ADULT_WEAR_QUERY_RE.test(s) || KIDS_QUERY_RE.test(s)) {
+    s = s.replace(APPAREL_BODY_STAT_RE, " ");
+  }
+  return s.replace(/\s+/g, " ").trim();
 }
 
 export function buildRelaxedSearchQueries(keyword) {
-  const raw = String(keyword || "").replace(/[，,、/]+/g, " ").replace(/\s+/g, " ").trim();
+  const raw = String(keyword || "").replace(/[，,、]+/g, " ").replace(/\s+/g, " ").trim();
   if (!raw) return [];
   const out = [raw];
 
-  // 1. 剥离预算词、SKU 软尺寸（60cm/L码/42码）及常见软修饰词（支持粘连写法如 "奶蛙抱枕60cm"）
-  const strippedInline = raw
-    .replace(BUDGET_PHRASE_RE, " ")
+  // 1. 剥离预算词、服饰身高体重/裸尺码（170/55、55kg、S/M）、SKU 软尺寸（60cm/L码/42码）及常见软修饰词
+  const strippedInline = stripSearchNoiseParams(raw)
     .replace(SOFT_DIM_RE, " ")
     .replace(SKU_SIZE_RE, " ")
+    .replace(/[/]+/g, " ")
     .replace(/\s+/g, " ")
     .trim();
   const nonSoftTokens = strippedInline.split(" ").filter((t) => t && !SOFT_MOD_WORD_RE.test(t));
@@ -1589,12 +1595,25 @@ export function buildRelaxedSearchQueries(keyword) {
     if (zhAlt.length >= 2 && !out.includes(zhAlt)) out.push(zhAlt);
   }
 
-  // 3. 仅在仍有 >=3 个实词时，进一步剥离颜色词（绝不砍掉品牌、硬型号或把 2 词查询砍成 1 词）
+  // 3. 仍有 >=3 个实词时：先剥颜色词；若仍超出 3 词，兜底保留品牌/硬型号/硬单位+核心品名（绝不把 2 词砍成 1 词）
   if (nonSoftTokens.length >= 3) {
     const noColor = nonSoftTokens.filter((t) => !COLOR_WORD_RE.test(t));
     if (noColor.length >= 2 && noColor.length < nonSoftTokens.length) {
       const q2 = noColor.join(" ").trim();
       if (q2.length >= 2 && !out.includes(q2)) out.push(q2);
+    }
+    if (nonSoftTokens.length >= 4 && out.length < 3) {
+      const qSlots = extractSlotsJs(q1);
+      const isSacred = (t) => {
+        const tl = t.toLowerCase();
+        if (BRAND_SYNONYMS_JS[tl]) return true;
+        if (/^\d+(?:\.\d+)?(?:tb|gb|mb|kg|ml|g|l|w|hz|mah|寸|英寸|匹|升|毫安时?|包|卷|瓶|箱|盒)$/i.test(tl)) return true;
+        for (const m of qSlots.models) if (tl.includes(m)) return true;
+        return ADULT_WEAR_QUERY_RE.test(t) && t.length >= 2;
+      };
+      const sacred = nonSoftTokens.filter(isSacred);
+      const q3 = (sacred.length >= 1 ? sacred : nonSoftTokens.slice(0, 2)).join(" ").trim();
+      if (q3.length >= 2 && !out.includes(q3)) out.push(q3);
     }
   }
   return out.slice(0, 3);
@@ -1617,7 +1636,7 @@ function scoreKeywordModifierMatch(keyword, title) {
 }
 
 function isSearchCandidateAcceptable(keyword, candTitle, candShop = "", candBrand = "") {
-  const cleanKw = stripBudgetPhrases(keyword) || keyword;
+  const cleanKw = stripSearchNoiseParams(keyword) || keyword;
   const core = checkCoreCompatibility(cleanKw, candTitle, candShop, { strictSize: false, strictVariantAll: false });
   if (!core) return false;
   const { cl, clCompact, shop } = core;

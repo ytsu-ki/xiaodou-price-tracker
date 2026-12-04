@@ -798,6 +798,9 @@ test("/v1/search fans out across Taobao, JD, PDD, and SMZDM, filters refurbished
   assert.deepEqual(buildRelaxedSearchQueries("优衣库 灰色 卫衣"), ["优衣库 灰色 卫衣", "优衣库 卫衣"]);
   assert.deepEqual(buildRelaxedSearchQueries("显示器27寸"), ["显示器27寸", "显示器 27寸"]);
   assert.deepEqual(buildRelaxedSearchQueries("安克 充电宝 20000毫安"), ["安克 充电宝 20000毫安", "安克 充电宝 20000mAh"]);
+  assert.deepEqual(buildRelaxedSearchQueries("长款轻薄羽绒服 170cm 55kg"), ["长款轻薄羽绒服 170cm 55kg", "长款轻薄羽绒服"]);
+  assert.deepEqual(buildRelaxedSearchQueries("长款轻薄羽绒服 170/55"), ["长款轻薄羽绒服 170/55", "长款轻薄羽绒服"]);
+  assert.deepEqual(buildRelaxedSearchQueries("长款轻薄羽绒服 S/M"), ["长款轻薄羽绒服 S/M", "长款轻薄羽绒服"]);
   const ssdQ = buildRelaxedSearchQueries("致态 TiPlus7100 2TB 固态硬盘");
   assert.ok(ssdQ.every((q) => q.includes("TiPlus7100") && q.includes("2TB")));
 });
@@ -905,6 +908,14 @@ test("/v1/search guards brand/noun/spaced-model/inner-pot, relaxes after filteri
             ],
           });
         }
+        if (q === "长款轻薄羽绒服") {
+          return mockResponse({
+            status: 200,
+            content: [
+              { tao_id: "AAA-DWN00001", tao_title: "森马长款轻薄90白鸭绒羽绒服女冬", shop_title: "森马官方旗舰店", quanhou_jiage: "219" },
+            ],
+          });
+        }
         return mockResponse({ status: 200, content: [] });
       }
       if (url.includes("open_jing_union_open_goods_query.ashx")) {
@@ -950,6 +961,10 @@ test("/v1/search guards brand/noun/spaced-model/inner-pot, relaxes after filteri
 
   const rLuckin = JSON.parse((await gw.handle({ url: `/v1/search?platforms=taobao&keyword=${encodeURIComponent("瑞幸 冻干咖啡 18颗")}` })).body);
   assert.ok(rLuckin.platforms.taobao[0].caveats.includes("临期"));
+
+  const rDown = JSON.parse((await gw.handle({ url: `/v1/search?platforms=taobao&keyword=${encodeURIComponent("长款轻薄羽绒服 170cm 55kg")}` })).body);
+  assert.equal(rDown.platforms.taobao.length, 1);
+  assert.equal(rDown.platforms.taobao[0].price, 219);
 
   // 6. Partial error sets Cache-Control: no-store
   const rErrSearch = await gw.handle({ url: `/v1/search?platforms=jd&keyword=${encodeURIComponent("测试")}` });

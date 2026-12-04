@@ -645,6 +645,13 @@ class PradarEndToEndTests(unittest.TestCase):
         self.assertTrue(mod._token_in_text("20000毫安", "Anker安克充电宝20000mAh"))
         self.assertTrue(mod._token_in_text("20000毫安", "Anker安克充电宝2万毫安"))
 
+        # 2c. Apparel height/weight (170cm 55kg / 170/55 / S/M) never kills clothing search even when passed in --spec
+        down = mod._filter_search_items(
+            [{"title": "森马长款轻薄90白鸭绒羽绒服女冬", "price": 219.0, "caveats": []}],
+            "长款轻薄羽绒服 170cm 55kg", [], [], "170cm 55kg S/M", False,
+        )
+        self.assertEqual(len(down), 1)
+
         # 3. stage + watch --candidate with raw resolved_query preserves commerce adapter
         st = self.run_cli(
             "stage",
